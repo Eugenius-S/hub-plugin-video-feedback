@@ -674,17 +674,6 @@ export function createIsland(o) {
     under(toast);
     toastTimer = setTimeout(dismissToast, toastMs);
   }
-  // a plain note under the island (no undo): the recording limit is near
-  function note(text, ms = 8000) {
-    if (!opened || !text) return;
-    dismissToast();
-    toast = o.el("div", "vfd-toast");
-    toast.setAttribute("role", "status");
-    toast.append(o.el("span", "vfd-toast-text", text));
-    root.append(toast);
-    under(toast);
-    toastTimer = setTimeout(dismissToast, ms);
-  }
   function dismissToast() {
     clearTimeout(toastTimer);
     toast?.remove();
@@ -1165,5 +1154,5 @@ export function createIsland(o) {
   }
   function destroy() { close(); }
 
-  return { open, close, destroy, isOpen: () => opened, pick, recording, floatForScreen, isFloating: () => !!pipWin, box: root, canvas, strokes: () => strokes.length, note };
+  return { open, close, destroy, isOpen: () => opened, pick, recording, floatForScreen, isFloating: () => !!pipWin, box: root, canvas, strokes: () => strokes.length };
 }

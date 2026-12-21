@@ -313,8 +313,8 @@ async function fieldRow() {
   } finally { b.close(); h.close(); }
 }
 
-// 1c. the recording limit: a minute before it the island warns, at the limit the recording stops and says so (the time is moved, not waited for)
-async function limit() {
+// 1c. no ceiling: past 10 minutes and past an hour the recording goes on with no warning (the time is moved, not waited for)
+async function noLimit() {
   const h = newHub();
   await h.listen();
   const b = await launch();
@@ -322,16 +322,11 @@ async function limit() {
     await load(b, h, "?bg=light");
     await view(b);
     await island(b);
-    await b.ev("globalThis.__videoFeedback().t0 -= 8 * 60e3");
-    await sleep(700);
-    check(await b.ev("!document.querySelector('.vfd-toast')"), "at 8:00 no warning yet");
-    await b.ev("globalThis.__videoFeedback().t0 -= 60e3");
-    await until(() => b.ev("!!document.querySelector('.vfd-toast')"), "the island warns a minute before the limit", 5000);
-    check(await b.ev("/in a minute.*10 min/.test(document.querySelector('.vfd-toast').textContent)"), "the warning names the limit");
-    check(await phase(b) === "rec", "the recording goes on after the warning");
-    await b.ev("globalThis.__videoFeedback().t0 -= 60e3");
-    await until(() => h.sends.length, "the limit stops the recording and it is sent", 30000);
-    check(await b.ev("/limit is 10 min, recorded 10:0/.test(document.querySelector('.vf-banner')?.textContent || '')"), "the page says the recording stopped at the limit and how much was recorded");
+    await b.ev("globalThis.__videoFeedback().t0 -= 61 * 60e3");
+    await sleep(1500);
+    check(await phase(b) === "rec", "an hour in, the recording goes on");
+    check(await b.ev("!document.querySelector('.vfd-toast')"), "no limit warning");
+    check(h.sends.length === 0, "nothing was sent by itself");
   } finally { b.close(); h.close(); }
 }
 
@@ -2056,7 +2051,7 @@ async function noPip() {
   } finally { b.close(); h.close(); }
 }
 
-const cases = { noPip, macNoPip, limit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, reloadAfterAccept, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
+const cases = { noPip, macNoPip, noLimit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, reloadAfterAccept, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
 let failed = 0;
 for (const [name, fn] of Object.entries(cases)) {
   if (only && only !== name) continue;

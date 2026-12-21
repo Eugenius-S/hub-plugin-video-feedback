@@ -15,8 +15,6 @@ export const STR = {
     transcribing: "◌ Transcribing {done}/{all}",
     tab_work: "◌ {done}/{all} · transcribing",
     sending: "Sending the frames and the video to the chat…",
-    limit_soon: "The recording stops in a minute (limit {min} min)",
-    limit_stop: "Recording stopped: the limit is {min} min, recorded {time}.",
     screen_failed: "Could not start screen recording: {err}",
     no_mic: "No access to the microphone, recording the screen only",
     tab_title: "● {time} · recording",
@@ -103,6 +101,11 @@ export const STR = {
     audio_nophrases: "There is no phrase text, the audio of the recording is saved: `{path}`. Transcribe it — "
       + "`hub voice transcribe --remove \"{path}\"` (the file is deleted after transcription) — and go through it by "
       + "the same timecodes.",
+    audio_parts: "The audio of the recording is saved in parts (in order, join them byte for byte into one .webm): {paths}. "
+      + "Transcribe the joined file — `hub voice transcribe --remove <file>` (it is deleted after transcription) — and go "
+      + "through it by the same timecodes. When done, delete all the parts.",
+    full_text: "The recording is long, the message has only its beginning: every phrase with its frame marks is in `{path}`. "
+      + "Read the file first, then delete it.",
     video_parts: "The screen video is saved in parts (in order, join them byte for byte into one .webm): {paths}. "
       + "When done, delete all the parts.",
     video_one: "The screen video is saved: `{path}`. When done, delete the file.",
@@ -119,8 +122,6 @@ export const STR = {
     transcribing: "◌ Расшифровка {done}/{all}",
     tab_work: "◌ {done}/{all} · расшифровка",
     sending: "Отправляю кадры и видео в чат…",
-    limit_soon: "Через минуту запись остановится (лимит {min} мин)",
-    limit_stop: "Запись остановлена: лимит {min} мин, записано {time}.",
     screen_failed: "Не удалось включить запись экрана: {err}",
     no_mic: "Нет доступа к микрофону, пишу только экран",
     tab_title: "● {time} · запись",
@@ -201,6 +202,9 @@ export const STR = {
       + "(файл удалится после расшифровки) — и разбери по тем же таймкодам.",
     audio_nophrases: "Текста фраз нет, звук записи сохранён: `{path}`. Расшифруй его — "
       + "`hub voice transcribe --remove \"{path}\"` (файл удалится после расшифровки) — и разбери по тем же таймкодам.",
+    audio_parts: "Звук записи сохранён частями (по порядку, склей байт в байт в один .webm): {paths}. Расшифруй склеенный файл — "
+      + "`hub voice transcribe --remove <файл>` (удалится после расшифровки) — и разбери по тем же таймкодам. Разобрал — удали все части.",
+    full_text: "Запись длинная, в сообщении только её начало: все фразы с метками кадров — в `{path}`. Сначала прочти файл, потом удали его.",
     video_parts: "Видео экрана сохранено частями (по порядку, склей байт в байт в один .webm): {paths}. Разобрал — удали все части.",
     video_one: "Видео экрана сохранено: `{path}`. Разобрал — удали файл.",
   },

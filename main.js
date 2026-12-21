@@ -9,7 +9,7 @@
 // the text said "The video was not saved"); it is erased from the browser after the hub accepted the message.
 // UI texts and the message to the session: en by default, ru when the hub language is Russian (strings.js, picked by
 // hub.lang at use time).
-import { FRAMES, MAX_MS, TRASH_MS, VOICE, WARN_MS, bundles, clock, frameName, message, phrases, pick, sentSummary, stamp, triage, zip } from "./lib.js";
+import { FRAMES, MSG_MAX, TRASH_MS, VOICE, bundles, clock, frameName, message, phrases, pick, sentSummary, stamp, triage, zip } from "./lib.js";
 import { createIsland, icon } from "./island.js";
 import { tr } from "./strings.js";
 import { fieldHolder } from "./fieldrow.js";
@@ -374,13 +374,6 @@ function piece(stream, onChunk, slice, kind = AUDIO) {
 async function tick(r) {
   if (R !== r || r.phase !== "rec") return;
   const t = performance.now() - r.t0;
-  if (t >= MAX_MS) { r.limit = true; return stop(); }
-  if (t >= MAX_MS - WARN_MS && !r.warned) {   // a minute before the limit: the recording would end by itself, silently
-    r.warned = true;
-    const note = tr(lang(), "limit_soon", { min: MAX_MS / 60e3 });
-    r.island?.note(note, 10000);
-    banner(note, 10000);
-  }
   r.ticks++;
   if (r.ticks % 20 === 0) saveMeta(r);   // the length, in case the tab is reloaded in the middle of a recording
   if (r.ticks % 4 === 0) {
@@ -518,7 +511,6 @@ function grabber(track, workerUrl) {
   return grab;
 }
 
-let limitNote = "";   // set when the recording ended at the limit: said on the page until the delivery is done
 async function stop() {
   const r = R;
   if (!r) return;
@@ -526,7 +518,6 @@ async function stop() {
   if (r.phase !== "rec") return;
   r.phase = "work";
   const length = performance.now() - r.t0;
-  limitNote = r.limit ? t("limit_stop", { min: MAX_MS / 60e3, time: clock(length) }) : "";
   r.worker.terminate();
   document.title = r.title;
   paintAll();
@@ -542,7 +533,7 @@ async function stop() {
   try {
     progress(r);
     await drained(r);
-    banner(limitNote ? `${limitNote} ${t("sending")}` : t("sending"), 0, null, !limitNote);
+    banner(t("sending"), 0, null, true);
     r.length = length;
     r.stopped = true;
     const screen = video ? await video : null;   // the whole screen video (the chunks are also in IndexedDB, in case sending breaks off)
@@ -601,6 +592,19 @@ async function restore(r) {
   await resume(ctx);   // another recording is running: its chat's button sends it once that one is done
 }
 
+// a file in parts up to VIDEO_PART (an attachment is up to 20 MB), in order, joined byte for byte; `paths` holds the
+// parts already uploaded, so a broken-off delivery goes on from the next part
+async function upParts(blob, name, mime, paths, job) {
+  const n = Math.ceil(blob.size / VIDEO_PART);
+  for (let i = paths.length; i < n; i++) {
+    const b = blob.slice(i * VIDEO_PART, (i + 1) * VIDEO_PART);
+    const up = await again(async () => hubRef.post("/api/upload", { name: `${name}${n > 1 ? `-${i + 1}of${n}` : ""}.webm`,
+      mime, data: await base64(b) }), (x) => x?.data?.path);
+    paths.push(up.data.path);
+    await saveMeta(job);
+  }
+}
+
 // delivery: frames, audio (if the phrases have no text), the message. The hub did not answer (restart): retry; the recording
 // leaves IndexedDB only after the hub accepted the message. What is already uploaded (sent) is not uploaded again
 async function deliver(job, ctx) {
@@ -646,11 +650,13 @@ async function deliver(job, ctx) {
     }
     // everything was transcribed: no audio needed; the recording was cut off (the page was reloaded in the middle): the end exists only in the audio
     if (job.whole && (!job.stopped || job.list.some((p) => !p.text)) && !sent.audioDone) {
+      // a long recording's audio is over one upload: parts up to 18 MB like the video (joined byte for byte)
       try {
         const b = job.whole;
-        const up = await again(async () => hubRef.post("/api/upload", { name: `voice-${new Date().toTimeString().slice(0, 5).replace(":", "-")}.webm`,
-          mime: b.type || "audio/webm", data: await base64(b) }), (x) => x?.data?.path);
-        sent.audio = up.data.path;
+        const name = `voice-${new Date().toTimeString().slice(0, 5).replace(":", "-")}`;
+        sent.voiceParts = sent.voiceParts || [];
+        await upParts(b, name, b.type || "audio/webm", sent.voiceParts, job);
+        sent.audio = sent.voiceParts.length > 1 ? sent.voiceParts : sent.voiceParts[0];
       } catch { /* no audio - the phrases and frames go anyway */ }
       sent.audioDone = true;
       await saveMeta(job);
@@ -661,15 +667,8 @@ async function deliver(job, ctx) {
     // the feedback forever)
     if (job.video?.size && !sent.videoDone) {
       sent.video = sent.video || [];
-      const n = Math.ceil(job.video.size / VIDEO_PART);
       try {
-        for (let i = sent.video.length; i < n; i++) {
-          const b = job.video.slice(i * VIDEO_PART, (i + 1) * VIDEO_PART);
-          const up = await again(async () => hubRef.post("/api/upload", { name: `screen-video${n > 1 ? `-${i + 1}of${n}` : ""}.webm`,
-            mime: "video/webm", data: await base64(b) }), (x) => x?.data?.path);
-          sent.video.push(up.data.path);
-          await saveMeta(job);
-        }
+        await upParts(job.video, "screen-video", "video/webm", sent.video, job);
       } catch (e) {
         sent.videoFails = (sent.videoFails || 0) + 1;
         await saveMeta(job);
@@ -679,15 +678,25 @@ async function deliver(job, ctx) {
       sent.videoDone = true;
       await saveMeta(job);
     }
-    const text = message({ length: job.length, phrases: job.list, frames, voice: job.voice, audio: sent.audio,
+    const said = { length: job.length, phrases: job.list, frames, voice: job.voice, audio: sent.audio,
       cut: !job.stopped, video: sent.video || null, tags: job.tags || [], drew: !!job.drew,
-      archive: sent.archive?.length ? { paths: sent.archive, count: job.frames.length } : null, lang: lang() });
+      archive: sent.archive?.length ? { paths: sent.archive, count: job.frames.length } : null, lang: lang() };
+    let text = message(said);
+    // a long recording is over the hub's message limit: the whole text goes as a file, the message keeps its beginning
+    if (text.length > MSG_MAX) {
+      if (!sent.full) {
+        const up = await again(async () => hubRef.post("/api/upload", { name: "feedback-full.md", mime: "text/markdown",
+          data: await base64(new Blob([text], { type: "text/markdown" })) }), (x) => x?.data?.path);
+        sent.full = up.data.path;
+        await saveMeta(job);
+      }
+      text = message({ ...said, full: sent.full });
+    }
     await again(() => ctx.send(text, sent.metas, `vf-${job.id}`), (x) => x && !x.error);
     await forget(job.id);
     pending = pending.filter((x) => x.id !== job.id);
     const sum = sentSummary(job.list.length, sent.archive?.length ? job.frames.length : frames.length, lang());
-    banner(limitNote ? `${limitNote} ${sum}` : sum, limitNote ? 12000 : 4000);
-    limitNote = "";
+    banner(sum, 4000);
     return true;
   } catch (e) {
     banner(t("not_sent", { err: e?.message || e }), 15000);

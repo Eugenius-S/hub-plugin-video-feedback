@@ -73,6 +73,21 @@ class Source(unittest.TestCase):
         self.assertNotIn("memory: false", js)                          # video chunks pile up in memory, not only in IndexedDB
         self.assertIn("VIDEO_TRIES", js)                               # a hub refusal does not lose the video at once: the recording waits for the next visit
 
+    def test_no_recording_ceiling_and_long_recordings_get_through(self):
+        # Dec 21: a 10:00 recording stopped itself at the MAX_MS ceiling mid-talk; the owner: "remove the 10 minute ceiling".
+        # With no ceiling, a long recording must still pass the hub: an upload is up to 20 MB (audio goes in parts like the
+        # video) and a message is up to 20000 characters (the full text goes as a file, the message is cut to MSG_MAX)
+        js = read("main.js")
+        self.assertNotIn("MAX_MS", js)
+        self.assertNotIn("WARN_MS", js)
+        self.assertNotIn("limit_", js)
+        self.assertNotIn("r.limit", js)
+        self.assertIn("upParts(", js)
+        self.assertNotIn("data: await base64(b) }), (x) => x?.data?.path);\n        sent.audio = up.data.path", js)
+        self.assertIn("MSG_MAX", js)
+        self.assertIn("sent.full", js)
+        self.assertIn("noLimit,", read(os.path.join("tests", "e2e", "run.mjs")))
+
     def test_stop_works_from_any_chat(self):
         # one recording per page: the button, the bin and the pen act on it from every chat; only delivery ("work") is locked
         js = read("main.js")

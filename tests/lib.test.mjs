@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { COLORS, DRAW, FRAMES, INK_KEY, VOICE, bundles, clock, count, fadeAlpha, fmtDuration, frameName, hex2rgb, hsv2rgb, inkColor, matchItem, rgb2hex, rgb2hsv,
-  isMac, mediaUrl, message, phrases, pick, sentSummary, stamp, zip } from "../lib.js";
+  isMac, MSG_MAX, mediaUrl, message, phrases, pick, sentSummary, stamp, zip } from "../lib.js";
 import { STR, tr } from "../strings.js";
 
 // loudness over time: speech where [from, to)
@@ -107,6 +107,36 @@ test("a recording cut off (the page was reloaded in the middle): it says so, the
   assert.match(text, /The recording was interrupted/);
   assert.match(text, /The audio of the recording is saved: `C:\/state/);
   assert.doesNotMatch(message({ length: 5000, voice: true, frames: [], phrases: [{ speech: 0, text: "ok" }] }), /interrupted/);
+});
+
+test("no recording ceiling: nothing stops a long recording by itself (the owner's word)", async () => {
+  const lib = await import("../lib.js");
+  assert.equal("MAX_MS" in lib, false);
+  assert.equal("WARN_MS" in lib, false);
+  for (const lang of Object.keys(STR)) assert.equal(Object.keys(STR[lang]).some((k) => k.startsWith("limit_")), false, lang);
+});
+
+test("a long recording: the message fits the hub's text limit, every phrase is in the file next to it", () => {
+  const list = Array.from({ length: 900 }, (_, i) => ({ speech: i * 4000, text: `phrase number ${i} about the screen and what is wrong with it` }));
+  const frames = list.slice(0, 12).map((p, i) => ({ t: p.speech + 400, kind: "onset", phrase: i }));
+  const base = { length: 3600e3, voice: true, frames, phrases: list, video: ["C:/a/v1.webm", "C:/a/v2.webm"] };
+  assert.ok(message(base).length > MSG_MAX);                         // whole, an hour of talk is over the hub's 20000
+  const text = message({ ...base, full: "C:/a/feedback-full.md" });
+  assert.ok(text.length <= MSG_MAX, String(text.length));
+  assert.match(text, /^Video feedback, 60:00/);
+  assert.match(text, /0:00 “phrase number 0 /);                      // the beginning stays in the message
+  assert.doesNotMatch(text, /phrase number 899 /);                    // the end is only in the file
+  assert.match(text, /`C:\/a\/feedback-full\.md`/);                   // ...and the file is named
+  assert.match(text, /C:\/a\/v2\.webm/);                              // the tail (video, archives) is never cut
+  assert.equal(message({ ...base, phrases: list.slice(0, 3), full: "C:/a/x.md" }).includes("x.md"), false);   // short: no file line
+});
+
+test("long audio goes in parts: the message names them in order and how to join them", () => {
+  const audio = ["C:/a/voice-1of2.webm", "C:/a/voice-2of2.webm"];
+  const text = message({ length: 5000, voice: false, frames: [], phrases: [{ speech: 0, text: "" }], audio });
+  assert.match(text, /`C:\/a\/voice-1of2\.webm`, `C:\/a\/voice-2of2\.webm`/);
+  assert.match(text, /byte for byte/);
+  assert.match(text, /hub voice transcribe --remove/);
 });
 
 test("a cut-off recording with video: the video paths, parts in order", () => {

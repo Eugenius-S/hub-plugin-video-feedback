@@ -13,10 +13,12 @@ export const VOICE = {
 // a frame every `every` ms unconditionally;
 // the chat gets `max` best ones as pictures, all of them go in the archive
 export const FRAMES = { max: 12, every: 500, part: 18 * 1024 * 1024 };
-export const MAX_MS = 10 * 60e3;
+// no ceiling on the length of a recording (the owner's word); what keeps a long one deliverable: uploads go in parts up
+// to 18 MB (an attachment is up to 20 MB) and the message is cut to MSG_MAX (the hub takes up to 20000 characters), the
+// full text going next to it as a file
+export const MSG_MAX = 19000;
 // macOS (any browser): no floating pen window, the island stays on the page and the whole screen is recorded
 export const isMac = (nav = globalThis.navigator) => /^mac/i.test(nav?.userAgentData?.platform || nav?.platform || "");
-export const WARN_MS = 60e3;   // the island warns this long before the limit
 
 // Phrases. step(t, rms) -> what to do now: {cut: a phrase or null, restart, frame: "onset" | null}.
 // A piece of the recording runs continuously and is cut only in silence, so the first syllable is not lost.
@@ -150,7 +152,7 @@ export const clock = (ms) => {
 
 // Message text (the session reads it), in the hub language: phrases by time, each with the marks of its frames
 // ([Image #N], like the pictures pasted into the input field). The format is the same in every language.
-export function message({ length, phrases: list, frames, voice, audio, cut, video, archive, tags = [], drew = false, lang }) {
+export function message({ length, phrases: list, frames, voice, audio, cut, video, archive, tags = [], drew = false, full = null, lang }) {
   const t = (key, vars) => tr(lang, key, vars);
   const head = t("head", { len: clock(length), video: t(video?.length ? "head_video" : "head_novideo") });
   const lines = [];
@@ -177,11 +179,26 @@ export function message({ length, phrases: list, frames, voice, audio, cut, vide
   if (archive?.paths?.length) tail.push(t("archive", { frames: count(archive.count, tr(lang, "frame_forms")),
     kind: t(archive.paths.length > 1 ? "archive_many" : "archive_one"), paths: archive.paths.map((x) => `\`${x}\``).join(", ") }));
   if (cut) tail.push(t("cut"));
-  if (audio) tail.push(t(cut ? "audio_cut" : "audio_nophrases", { path: audio }));
+  // the audio is one path or, when it is over an upload, parts in order (an old pending record has a plain string)
+  const voiceParts = Array.isArray(audio) ? audio : audio ? [audio] : [];
+  if (voiceParts.length === 1) tail.push(t(cut ? "audio_cut" : "audio_nophrases", { path: voiceParts[0] }));
+  else if (voiceParts.length) tail.push(t("audio_parts", { paths: voiceParts.map((x) => `\`${x}\``).join(", ") }));
   if (video?.length) tail.push(video.length > 1
     ? t("video_parts", { paths: video.map((v) => `\`${v}\``).join(", ") })
     : t("video_one", { path: video[0] }));
-  return [head, "", ...lines, ...loose, ...tagLines, ...(tail.length ? ["", ...tail] : [])].join("\n");
+  const body = [...lines, ...loose, ...tagLines];
+  const whole = [head, "", ...body, ...(tail.length ? ["", ...tail] : [])].join("\n");
+  if (!full || whole.length <= MSG_MAX) return whole;
+  // over the hub's limit: the full text is in the file `full`; the message keeps the beginning and the whole tail
+  tail.unshift(t("full_text", { path: full }));
+  let room = MSG_MAX - [head, "", "", ...tail].join("\n").length;
+  const kept = [];
+  for (const line of body) {
+    if (line.length + 1 > room) break;
+    kept.push(line);
+    room -= line.length + 1;
+  }
+  return [head, "", ...kept, "", ...tail].join("\n");
 }
 
 // ───── drawing over the screen: the pen island ─────
