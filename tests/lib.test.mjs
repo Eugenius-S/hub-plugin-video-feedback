@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { COLORS, DRAW, FRAMES, INK_KEY, VOICE, bundles, clock, count, fadeAlpha, fmtDuration, frameName, hex2rgb, hsv2rgb, inkColor, matchItem, rgb2hex, rgb2hsv,
-  isMac, MSG_MAX, mediaUrl, message, phrases, pick, sentSummary, stamp, zip } from "../lib.js";
+  isMac, MSG_MAX, VOICE_LIMIT, VOICE_WAITS, mediaUrl, message, phrases, pick, retryVoice, sentBanner, sentSummary, stamp, voiceAnswer, voiceStreak, zip } from "../lib.js";
 import { STR, tr } from "../strings.js";
 
 // loudness over time: speech where [from, to)
@@ -354,4 +354,101 @@ test("the bin keeps a recording a day: after a reload it is neither sent nor era
   assert.deepEqual(got.pending.map((x) => x.id), ["e", "a"]);
   assert.deepEqual(got.trash.map((x) => x.id), ["b"]);
   assert.deepEqual(got.expired.map((x) => x.id).sort(), ["c", "d"]);
+});
+
+// ───── the recognizer refuses (Dec 24: 148 phrases in a row, and the message said "(unintelligible)" for each) ─────
+test("an answer of /api/voice: words, no words, silence and a refusal are four different things", () => {
+  assert.deepEqual(voiceAnswer({ data: { text: " hello " } }), { text: "hello", silent: false, empty: false, fail: null });
+  assert.deepEqual(voiceAnswer({ data: { text: "" } }), { text: "", silent: false, empty: true, fail: null });
+  assert.deepEqual(voiceAnswer({ error: "no speech", status: 422 }), { text: "", silent: true, empty: false, fail: null });
+  assert.deepEqual(voiceAnswer({ error: "bad gateway", status: 502 }).fail, { status: 502, error: "bad gateway" });
+  // the hub's short reason is better than its general words; one line, not a page
+  assert.equal(voiceAnswer({ error: "kept", status: 502, data: { reason: "the engine\n is busy." } }).fail.error, "the engine is busy");
+  assert.ok(voiceAnswer({ error: "x".repeat(900), status: 502 }).fail.error.length <= 200);
+  assert.deepEqual(voiceAnswer({ error: "", status: 0 }).fail, { status: 0, error: "" });
+  assert.ok(voiceAnswer(undefined).fail);
+});
+
+test("two failed phrases in a row are counted, a recognized one starts over, silence changes nothing", () => {
+  const fail = { fail: { status: 502, error: "x" } };
+  assert.equal([fail, fail].reduce(voiceStreak, 0), 2);
+  assert.equal([fail, { text: "ok" }, fail].reduce(voiceStreak, 0), 1);
+  assert.equal([fail, { silent: true }, fail].reduce(voiceStreak, 0), 2);
+});
+
+// a clock that only sleep() moves; up(now, phrase): does the recognizer answer
+const retry = async (n, up, opt = {}) => {
+  let now = 0;
+  const asked = [], waits = [];
+  const list = Array.from({ length: n }, (_, i) => ({ i, text: "", blob: 1, fail: { status: 502, error: "x" } }));
+  await retryVoice(opt.list || list, { now: () => now, sleep: async (ms) => { now += ms; }, onWait: (ms) => waits.push(ms),
+    ask: async (p) => { asked.push(p.i); now += opt.took || 0; Object.assign(p, up(now, p) ? voiceAnswer({ data: { text: `w${p.i}` } }) : voiceAnswer({ error: "x", status: opt.status || 502 })); } });
+  return { list, asked, waits, now };
+};
+
+test("the recognizer stays down: one phrase a round, growing pauses, about two minutes in all", async () => {
+  const { list, asked, waits, now } = await retry(148, () => false);
+  assert.equal(asked.length, VOICE_WAITS.length);
+  assert.ok(asked.length < 12);
+  assert.ok(waits.every((w, i) => !i || w >= waits[i - 1]));
+  assert.ok(now >= 90e3 && now <= VOICE_LIMIT, String(now));
+  assert.ok(list.every((p) => p.fail && !p.text));
+  assert.ok(new Set(asked).size > 1);                          // another phrase each round: one bad recording must not hide a live recognizer
+  const slow = await retry(5, () => false, { took: 50e3 });    // a refusal after a long wait: the limit holds for the whole thing
+  assert.ok(slow.now <= VOICE_LIMIT + 50e3, String(slow.now));
+});
+
+test("phrases the retry had no time to ask are refused too, not unintelligible", async () => {
+  const never = Array.from({ length: 148 }, (_, i) => ({ i, from: i * 1000, speech: i * 1000, to: i * 1000 + 900, text: "", blob: 1 }));
+  await retry(0, () => false, { list: never });
+  const text = message({ length: 148e3, phrases: never, frames: [], voice: true, audio: "/a.webm", lang: "en" });
+  assert.equal((text.match(/^\d+:\d\d \(not transcribed\)/gm) || []).length, 148);
+  assert.ok(!/unintelligible/.test(text));
+});
+
+test("the recognizer comes back: every phrase left gets its words, once", async () => {
+  const { list, asked } = await retry(30, (now) => now >= 10e3);
+  assert.ok(list.every((p) => p.text === `w${p.i}` && !p.fail));
+  assert.equal(asked.length, 30 + 3);                          // three refused probes (0, 2, 7 s), then each phrase once
+});
+
+test("the recognizer falls again in the middle: the round stops, the rest wait for the next one", async () => {
+  let ok = 0;
+  const { list, asked } = await retry(40, (now) => now > 0 || ok++ < 5);
+  assert.ok(list.every((p) => p.text));
+  assert.ok(asked.length < 50, String(asked.length));
+});
+
+test("one recording the recognizer cannot take does not hold the others; an answered phrase is not asked again", async () => {
+  const { list } = await retry(4, (now, p) => p.i !== 0);
+  assert.deepEqual(list.map((p) => p.text), ["", "w1", "w2", "w3"]);
+  const done = [{ i: 0, text: "a", blob: 1 }, { i: 1, text: "", silent: true, blob: 1 }, { i: 2, text: "", empty: true, blob: 1 }, { i: 3, text: "", blob: null },
+    { i: 4, text: "", blob: 1, fail: { status: 413, error: "too long" } }];
+  assert.deepEqual((await retry(0, () => true, { list: done })).asked, []);
+});
+
+test("no words because the recognizer refused: the message says so, once, with the reason, the audio and the command", () => {
+  const fail = { status: 502, error: "the engine is busy" };
+  const base = { length: 9000, voice: true, frames: [], audio: "/a/voice.webm" };
+  const text = message({ ...base, phrases: [{ speech: 0, text: "", fail }, { speech: 2000, text: "", fail }, { speech: 4000, text: "", silent: true }, { speech: 6000, text: "", empty: true }] });
+  assert.deepEqual(text.split("\n").slice(2, 6), ["0:00 (not transcribed)", "0:02 (not transcribed)", "0:04 (unintelligible)", "0:06 (unintelligible)"]);
+  const about = text.split("\n").filter((x) => x.includes("the engine is busy"));
+  assert.equal(about.length, 1);
+  assert.match(about[0], /`\/a\/voice\.webm`/);
+  assert.match(about[0], /hub voice transcribe "\/a\/voice\.webm"/);
+  assert.equal(text.split("voice.webm").length - 1, 2);         // no second line about the same file
+  const ru = message({ ...base, lang: "ru", phrases: [{ speech: 0, text: "", fail }] });
+  assert.match(ru, /0:00 \(не распознано\)/);
+  assert.doesNotMatch(ru, /неразборчиво/);
+  assert.match(message({ ...base, audio: ["/a/1.webm", "/a/2.webm"], phrases: [{ speech: 0, text: "", fail }] }), /the engine is busy.*`\/a\/1\.webm`, `\/a\/2\.webm`/);
+  assert.match(message({ ...base, audio: null, phrases: [{ speech: 0, text: "", fail: { status: 0, error: "" } }] }), /no answer.*audio could not be attached/);
+  assert.match(message({ ...base, phrases: [{ speech: 0, text: "", fail: { status: 502, error: "" } }] }), /HTTP 502/);
+});
+
+test("the banner after sending says in plain words that the words were not recognized", () => {
+  const fail = { status: 502, error: "x" };
+  assert.equal(sentBanner([{ text: "a" }, { text: "", silent: true }], 3, "/a", "ru"), sentSummary(2, 3, "ru"));
+  assert.equal(sentBanner([{ text: "", fail }], 3, "/a", "ru"), "Отправлено. Слова не распознались, звук ушёл целиком");
+  assert.equal(sentBanner([{ text: "a" }, { text: "", fail }], 3, "/a", "ru"), "Отправлено: 2 фразы, 3 кадра. Часть слов не распозналась, звук ушёл целиком");
+  assert.doesNotMatch(sentBanner([{ text: "", fail }], 3, null, "en"), /whole/);
 });

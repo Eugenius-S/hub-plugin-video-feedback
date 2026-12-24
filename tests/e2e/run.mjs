@@ -58,10 +58,13 @@ function newHub(opts = {}) {
         if (s.sums.includes(sum)) s.again = (s.again || 0) + 1;
         s.sums.push(sum);
         if (n <= (s.voiceSilent || 0)) { s.busy--; s.quiet = (s.quiet || 0) + 1; return reply(422, { error: "no speech" }); }
+        // voiceDown: the recognizer refuses everything until a scenario takes it back
+        if (s.voiceDown) { s.busy--; return reply(502, { error: "speech recognition did not work", reason: "HTTP 503: the service is overloaded." }); }
         if (n <= (s.voiceFail || 0)) { s.busy--; s.failed = (s.failed || 0) + 1; return reply(502, { error: "the engine is restarting" }); }
         return setTimeout(() => { s.busy--; s.heard = (s.heard || 0) + 1; reply(200, { text: `phrase ${s.heard}` }); }, s.voiceDelay || 0);
       }
       if (url.pathname === "/api/upload") {
+        if (s.audioDown && /^voice-/.test(body.name || "")) { s.audioRefused = (s.audioRefused || 0) + 1; return reply(503, { error: "hub busy" }); }
         if (s.dieOnVideo && /^screen-video/.test(body.name || "") && s.restarts < s.dieOnVideo) {
           s.restarts++;
           return s.restart();   // the hub restarted in the middle of a video upload: the connection drops, the port is silent for 3 s
@@ -441,17 +444,181 @@ async function voiceRetry() {
   } finally { b.close(); h.close(); }
 }
 
-// 5b. silence (the hub answers 422: no speech) is an answer: not asked again, the phrase is sent as "(no transcript)"
+// 5b. silence (the hub answers 422: no speech) is an answer: not asked again, the phrase is sent as "(unintelligible)"
 async function voiceSilence() {
-  const h = newHub({ voiceSilent: 1 });
+  const h = newHub({ voiceSilent: 2 });
   await h.listen();
   const b = await launch();
   try {
     await load(b, h, "?pulse");
     await record(b, 12);
+    check(!(await b.ev(WARN)) && /^● /.test(await b.ev("document.title")), "silence is not a refusal: no warning");
     await b.ev("window.__root.querySelector('.vf-btn').click()");
     await until(() => h.sends.length, "the message in the chat", 90000);
-    check(h.quiet === 1 && !h.again, `the silent phrase was asked once (${h.quiet}), no repeats (${h.again || 0})`);
+    check(h.quiet === 2 && !h.again, `each silent phrase was asked once (${h.quiet}), no repeats (${h.again || 0})`);
+    const text = h.sends[0].text;
+    check((text.match(/^\d\S* \(unintelligible\)/gm) || []).length === 2 && !/not transcribed/.test(text), "the silent phrases are (unintelligible), not (not transcribed)");
+  } finally { b.close(); h.close(); }
+}
+
+// 5b2. the recognizer refuses every phrase: the person sees it while recording, wherever the island is; before sending one phrase
+// a round is asked, and the message says "not transcribed" with the reason and the whole audio
+const WARN = "document.querySelector('.vfd-warn')?.textContent || ''";
+const WARN_RU = "Слова не распознаются, но звук пишется. Можно продолжать";
+const boxOf = (b, q) => b.ev(`(() => { const r = document.querySelector(${JSON.stringify(q)}).getBoundingClientRect(); return { x: r.x, y: r.y, r: r.right, b: r.bottom }; })()`);
+const apart = (a, c) => a.r <= c.x || c.r <= a.x || a.b <= c.y || c.b <= a.y;
+const stopRec = (b) => b.ev("window.__root.querySelector('.vf-btn').click()");
+async function voiceDead() {
+  const h = newHub({ voiceDown: true });
+  await h.listen();
+  const b = await launch();
+  try {
+    await load(b, h, "?pulse&bg=light");
+    await view(b);
+    await b.ev("window.__hub.lang = 'ru'; window.__vfFast = 10; 0");
+    await record(b, 0);
+    await until(() => b.ev(WARN), "the warning on the island", 25000);
+    check(await b.ev(WARN) === WARN_RU, "the warning is in the owner's words");
+    check(await phase(b) === "rec", "the recording goes on");
+    await until(() => b.ev("document.title").then((x) => /^⚠ .*слова не распознаются/.test(x)), "the tab title says it too", 3000);
+    check(apart(await boxOf(b, ".vfd-island"), await boxOf(b, ".vfd-warn")), "the warning does not cover the island's buttons");
+    await shotOf(b, "recording-warning", { x: 0, y: 0, width: 1000, height: 700 });
+    const near = async () => { const i = await boxOf(b, ".vfd-island"), w = await boxOf(b, ".vfd-warn");
+      const x = Math.min(i.x, w.x) - 24, y = Math.min(i.y, w.y) - 20; return { x: Math.max(0, x), y: Math.max(0, y), width: Math.max(i.r, w.r) + 24 - x, height: Math.max(i.b, w.b) + 20 - y }; };
+    await shotOf(b, "recording-warning-close", await near());
+    await b.ev("document.querySelector('.vfd-color').click()");
+    await sleep(400);
+    check(apart(await boxOf(b, ".vfd-cpop"), await boxOf(b, ".vfd-warn")), "the colours open past the warning");
+    await shotOf(b, "warning-and-colours");
+    await b.ev("document.querySelector('.vfd-color').click()");
+    await b.ev("document.querySelector('.vfd-collapse').click()");
+    await sleep(400);
+    check(await b.ev(WARN) === WARN_RU && apart(await boxOf(b, ".vfd-island"), await boxOf(b, ".vfd-warn")), "the folded island keeps the warning");
+    await b.ev("document.querySelector('.vfd-collapse').click()");
+    await b.ev("document.querySelector('.vfd-btn[data-act=close]').click()");
+    check(await b.ev("document.querySelector('.vf-banner')?.textContent") === WARN_RU, "the island is closed: a banner says it");
+    await b.ev("globalThis.__videoFeedback().island.open(); 0");
+    check(await b.ev(WARN) === WARN_RU && !(await b.ev("!!document.querySelector('.vf-banner')")), "the island is back: the warning is on it, the banner is gone");
+    await sleep(6000);
+    const before = h.voice;
+    await stopRec(b);
+    await until(() => b.ev("document.querySelector('.vf-banner')?.textContent || ''").then((x) => /повторю через/.test(x)), "the wait before the next round is on the page", 15000);
+    check(!(await b.ev(WARN)), "stopped: the warning is gone");
+    await shotOf(b, "retry-wait");
+    await until(() => h.sends.length, "the message in the chat", 60000);
+    const text = h.sends[0].text, n = (text.match(/\(не распознано\)/g) || []).length - 1;   // one more in the explanation
+    check(h.voice - before >= 7 && h.voice - before <= 10, `one phrase a round is asked, not all ${n} (${h.voice - before} calls)`);
+    check(n >= 4 && !/неразборчиво/.test(text), `all ${n} phrases are (не распознано)`);
+    const audio = h.uploads.filter((u) => /^voice-/.test(u.name));
+    check(audio.length === 1 && isWebm(audio[0].path), "the whole audio is attached");
+    const line = text.split("\n").filter((x) => x.includes(audio[0].path));
+    check(line.length === 1 && line[0].includes("HTTP 503: the service is overloaded.") && line[0].includes(`hub voice transcribe "${audio[0].path}"`), "one line: the reason, the audio, the command");
+    await until(() => b.ev("document.querySelector('.vf-banner')?.textContent || ''").then((x) => x === "Отправлено. Слова не распознались, звук ушёл целиком"), "the banner in plain words", 5000);
+    await shotOf(b, "sent-banner", { x: 0, y: 0, width: 1000, height: 700 });
+    await b.ev(`(() => { const d = document.createElement('div'); d.id = 'msg'; d.style.cssText = 'position:fixed;inset:0;z-index:99999999;background:var(--background);padding:32px;font-size:15px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere';
+      d.textContent = ${JSON.stringify(text.replaceAll(h.dir, "/hub/attachments"))}; document.body.append(d); })()`);
+    await shotOf(b, "message");
+    check(h.sends.length === 1, "one message");
+  } finally { b.close(); h.close(); }
+}
+
+// 5b3. the recognizer comes back: while recording - the warning goes away with the first recognized phrase, under
+// the island and in the tab title; refused again and back during the retry - every phrase has its text
+async function voiceBack() {
+  const h = newHub({ voiceDown: true });
+  await h.listen();
+  const b = await launch();
+  const warn = "document.querySelector('.vfd-root .vfd-warn')?.textContent || ''";
+  try {
+    await load(b, h, "?pulse&bg=light");
+    await view(b);
+    await b.ev("window.__vfFast = 10; 0");
+    await record(b, 0);
+    await until(() => b.ev(warn), "the warning under the island", 25000);
+    // another tab is open: the hub tab's title is all the person sees of it
+    await until(() => b.ev("document.title").then((x) => x.startsWith("⚠")), "the tab title warns too", 5000);
+    h.voiceDown = false;
+    await until(async () => !(await b.ev(warn)), "a recognized phrase takes the warning away", 15000);
+    check(await phase(b) === "rec" && h.heard >= 1, "the recording went on");
+    await until(() => b.ev("document.title").then((x) => x.startsWith("●")), "the tab title is the usual one again", 5000);
+    h.voiceDown = true;
+    await until(() => b.ev(warn), "refused again: the warning is back", 25000);
+    await stopRec(b);
+    await until(() => b.ev("document.querySelector('.vf-banner')?.textContent || ''").then((x) => /retrying in/.test(x)), "the retry waits", 15000);
+    h.voiceDown = false;
+    await until(() => h.sends.length, "the message in the chat", 60000);
+    const text = h.sends[0].text, said = (text.match(/“phrase \d+”/g) || []).length;
+    check(said >= 4 && said === h.heard && !/not transcribed|unintelligible/.test(text), `every phrase has its text, each recognized once (${said})`);
+    check(!h.uploads.some((u) => /^voice-/.test(u.name)), "all the words are there: no audio needed");
+    check(h.sends.length === 1, "one message");
+  } finally { b.close(); h.close(); }
+}
+
+// 5b4. the network breaks during the retry and again during the video upload: the recording is kept, one whole message
+async function voiceOffline() {
+  const h = newHub({ voiceDown: true, dieOnVideo: 1 });
+  await h.listen();
+  const b = await launch();
+  try {
+    await load(b, h, "?pulse");
+    await b.ev("window.__vfFast = 5; 0");
+    await record(b, 10);
+    await stopRec(b);
+    await until(() => b.ev("document.querySelector('.vf-banner')?.textContent || ''").then((x) => /retrying in/.test(x)), "the retry waits", 15000);
+    h.restart();   // the connection drops, the port is silent for 3 s
+    h.voiceDown = false;
+    check(await held(b) && !h.sends.length, "no network: nothing is lost, the page is held");
+    await until(() => h.sends.length, "the message in the chat after the network is back", 90000);
+    const text = h.sends[0].text, vids = videos(h);
+    check((text.match(/“phrase \d+”/g) || []).length >= 3 && !/not transcribed/.test(text), "every phrase has its text");
+    check(h.restarts === 1 && vids.length === 1 && text.includes(vids[0].path), "the video arrived after the second break");
+    check(h.sends.length === 1, "one message");
+  } finally { b.close(); h.close(); }
+}
+
+// 5b6. no words and the audio does not upload: the recording stays in the browser with its audio, the next visit sends all of it
+async function voiceAudioKept() {
+  const h = newHub({ voiceDown: true, audioDown: true });
+  await h.listen();
+  const b = await launch();
+  try {
+    await load(b, h, "?pulse");
+    await b.ev("window.__vfFast = 50; 0");
+    await record(b, 8);
+    await stopRec(b);
+    await until(() => b.ev("document.querySelector('.vf-banner')?.textContent || ''").then((x) => /audio failed to upload/.test(x)), "the page says the audio is not sent", 60000);
+    check(h.audioRefused > 5 && !h.sends.length, "no message without the only copy of the words");
+    h.audioDown = false;
+    await load(b, h, "?pulse");
+    await b.ev("window.__vfFast = 50; 0");
+    await until(() => h.sends.length, "sent on the next visit", 60000);
+    const audio = h.uploads.filter((u) => /^voice-/.test(u.name));
+    check(audio.length === 1 && isWebm(audio[0].path) && h.sends[0].text.includes(audio[0].path), "the whole audio is in the message");
+    check(h.sends.length === 1, "one message");
+  } finally { b.close(); h.close(); }
+}
+
+// 5b5. the tab is reloaded in the middle of the retry: the recording goes on from there, what was recognized is not asked again
+async function voiceReload() {
+  const h = newHub();
+  await h.listen();
+  const b = await launch();
+  try {
+    await load(b, h, "?pulse");
+    await record(b, 0);
+    await until(() => h.heard >= 1, "the first phrase is recognized", 15000);
+    h.voiceDown = true;
+    await sleep(8000);
+    await stopRec(b);
+    await until(() => b.ev("document.querySelector('.vf-banner')?.textContent || ''").then((x) => /retrying in 5 s/.test(x)), "the retry waits", 20000);
+    await load(b, h, "?pulse");
+    h.voiceDown = false;
+    await until(() => h.sends.length, "the recording sent after the reload", 60000);
+    const text = h.sends[0].text, said = (text.match(/“phrase \d+”/g) || []).length;
+    check(said >= 3 && said === h.heard && !/not transcribed/.test(text), `every phrase has its text, each recognized once (${said})`);
+    check(videos(h).length === 1, "the video arrived");
+    await sleep(1500);
+    check(h.sends.length === 1, "one message");
   } finally { b.close(); h.close(); }
 }
 
@@ -2051,7 +2218,7 @@ async function noPip() {
   } finally { b.close(); h.close(); }
 }
 
-const cases = { noPip, macNoPip, noLimit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, reloadAfterAccept, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
+const cases = { noPip, macNoPip, noLimit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, reloadAfterAccept, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, voiceDead, voiceBack, voiceOffline, voiceReload, voiceAudioKept, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
 let failed = 0;
 for (const [name, fn] of Object.entries(cases)) {
   if (only && only !== name) continue;

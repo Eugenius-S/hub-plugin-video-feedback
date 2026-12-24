@@ -9,7 +9,8 @@
 // the text said "The video was not saved"); it is erased from the browser after the hub accepted the message.
 // UI texts and the message to the session: en by default, ru when the hub language is Russian (strings.js, picked by
 // hub.lang at use time).
-import { FRAMES, MSG_MAX, TRASH_MS, VOICE, bundles, clock, frameName, message, phrases, pick, sentSummary, stamp, triage, zip } from "./lib.js";
+import { FRAMES, MSG_MAX, TRASH_MS, VOICE, VOICE_ALARM, bundles, clock, frameName, message, phrases, pick, retryVoice, sentBanner, stamp,
+  triage, voiceAnswer, voiceStreak, zip } from "./lib.js";
 import { createIsland, icon } from "./island.js";
 import { tr } from "./strings.js";
 import { fieldHolder } from "./fieldrow.js";
@@ -22,7 +23,7 @@ const TAG_SHOT = 200;   // a frame this long after a tag is picked: the pick has
 const EDGE = 1280, PIXELS = 0.95e6, QUALITY = 0.6;
 const TICK = 250;
 const VIDEO_PART = 18 * 1024 * 1024;   // a video part in one upload
-const VIDEO_TRIES = 3;                 // visits with a hub refusal after which the message goes without the video
+const VIDEO_TRIES = 3;                 // visits with a hub refusal after which the message goes without the video (or the audio)
 // phrases transcribed at once. A local whisper may load its model on every call (~20-30 s a phrase): one at a time, a
 // 6-minute recording of 60 phrases waited 10 minutes after the stop with a bare spinner, and the owner took it for lost (Oct 21)
 const VOICE_JOBS = 2;
@@ -318,6 +319,7 @@ function record() {
   r.frames = [];        // frames: {t, kind, phrase, blob, n}
   r.waiting = [];       // phrases waiting for transcription
   r.running = 0;
+  r.refusals = 0;       // refusals of the recognizer in a row
   r.grab = grabber(r.screen.getVideoTracks()[0], hubRef.url("frame.js"));
   r.ticks = 0;
   r.title = document.title;
@@ -327,7 +329,7 @@ function record() {
     el: hubRef.el, t,
     timecode: () => stamp(performance.now() - r.t0), gallery,
     onTag: (item) => tag(r, item), onUntag: (i) => untag(r, i), onStroke: () => { r.drew = true; saveMeta(r); },
-    onToggle: () => paintAll(), onStop: () => stop(), onDiscard: () => discard(),
+    onToggle: () => { paintAll(); alarm(r); }, onStop: () => stop(), onDiscard: () => discard(),
   });
   r.island.open();
   // the island goes into its own small window at once, for any recording; if the browser wants a click first,
@@ -378,7 +380,7 @@ async function tick(r) {
   if (r.ticks % 20 === 0) saveMeta(r);   // the length, in case the tab is reloaded in the middle of a recording
   if (r.ticks % 4 === 0) {
     paintAll();
-    document.title = tr(lang(), "tab_title", { time: clock(t) });
+    document.title = tr(lang(), r.refusals >= VOICE_ALARM ? "tab_title_warn" : "tab_title", { time: clock(t) });
   }
   if (r.an) {
     r.an.getFloatTimeDomainData(r.buf);
@@ -413,17 +415,30 @@ function hear(r, cut, blob, listen = true) {
 
 // the transcription queue: up to VOICE_JOBS phrases at once, in the order they were said
 function pump(r) {
+  // stopped while the recognizer refuses: the queue is not run through it, the retry before sending asks one phrase at a time
+  if (r.phase === "work" && r.refusals >= VOICE_ALARM) r.waiting = [];
   while (r.running < VOICE_JOBS && r.waiting.length) {
     const p = r.waiting.shift();
     r.running++;
     transcribe(p).then(() => {
       r.running--;
+      r.refusals = voiceStreak(r.refusals, p);
+      alarm(r);
       saveMeta(r);
       progress(r);
       pump(r);
       if (!r.running && !r.waiting.length) r.onDrain?.();
     });
   }
+}
+// The recognizer refuses while the person talks: a line under the island for as long as it lasts (the tab title says it too,
+// see tick: the hub tab is usually out of sight). The island is closed: the same words as a banner on the page
+function alarm(r) {
+  const on = R === r && r.phase === "rec" && r.refusals >= VOICE_ALARM;
+  r.island?.warn(on ? t("voice_warn") : null);
+  const flat = on && !r.island?.isOpen();
+  if (flat) banner(t("voice_warn")); else if (r.flat) banner("");
+  r.flat = flat;
 }
 const drained = (r) => new Promise((ok) => {
   const check = () => (!r.running && !r.waiting.length ? ok() : (r.onDrain = check));
@@ -442,21 +457,35 @@ function progress(r) {
 
 // phrase -> text. hubRef.post does not throw: a refusal or no answer comes back as {error, status}.
 // A failure (the engine restarted, the hub was busy, no answer) is tried once more at once; still nothing - the phrase
-// waits for the retry at sending, and without text it goes as audio. 422 is silence (the hub heard no speech): an answer,
-// not a failure - the same sound gets the same answer, so no retry.
-async function transcribe(p) {
+// keeps the reason (p.fail) and waits for the retry at sending, and without text it goes as audio. 422 is silence (the hub
+// heard no speech): an answer, not a failure - the same sound gets the same answer, so no retry.
+async function transcribe(p, tries = 2) {
   try {
     const b = await p.blob;
     const data = await base64(b);
-    for (let n = 0; n < 2; n++) {
-      const res = await hubRef.post("/api/voice", { data, mime: b.type });
-      if (!res?.error) { p.text = String(res?.data?.text || "").trim(); break; }
-      if (res.status === 422) { p.silent = true; break; }
-      if (n) break;
+    for (let n = 1; ; n++) {
+      Object.assign(p, voiceAnswer(await hubRef.post("/api/voice", { data, mime: b.type })));
+      if (!p.fail || n >= tries) break;
       await sleep(1500);
     }
-  } catch { /* not recognized - the message will say so */ }
+  } catch (e) { p.fail = { status: 0, error: String(e?.message || e) }; }
   p.heard = true;
+}
+
+const fast = () => globalThis.__vfFast || 1;   // only for the tests: shorter pauses
+
+// the phrases that were refused get their words before sending, if the recognizer comes back within about two minutes. Every
+// answer is saved at once: a reload in the middle goes on from there
+async function hearLost(job) {
+  const all = job.list.length;
+  let asked = false;
+  const said = () => banner(t("transcribing", { done: job.list.filter((p) => p.text || p.silent || p.empty).length, all }), 0, null, true);
+  await retryVoice(job.list, {
+    jobs: VOICE_JOBS, sleep: (ms) => sleep(ms / fast()),
+    onWait: (ms) => banner(t("voice_wait", { n: ms / 1000 }), 0, null, true),
+    ask: async (p) => { asked = true; said(); await transcribe(p, 1); await saveMeta(job); },
+  });
+  if (asked) { await saveMeta(job); banner(t("sending"), 0, null, true); }
 }
 
 async function shoot(r, t, kind, extra) {
@@ -530,6 +559,8 @@ async function stop() {
   }
   const video = r.video?.stop();
   release(r);
+  alarm(r);
+  pump(r);
   try {
     progress(r);
     await drained(r);
@@ -570,6 +601,7 @@ async function discard() {
     stops.push(blob);
   }
   release(r);
+  alarm(r);
   R = null;
   paintAll();
   await Promise.all(stops);
@@ -609,14 +641,7 @@ async function upParts(blob, name, mime, paths, job) {
 // leaves IndexedDB only after the hub accepted the message. What is already uploaded (sent) is not uploaded again
 async function deliver(job, ctx) {
   try {
-    if (job.voice) {
-      const left = job.list.filter((p) => !p.text && !p.silent && p.blob);
-      for (const [i, p] of left.entries()) {
-        banner(t("transcribing", { done: i, all: left.length }), 0, null, true);
-        await transcribe(p);
-      }
-      if (left.length) banner(t("sending"), 0, null, true);
-    }
+    if (job.voice) await hearLost(job);
     const lengths = job.list.map((p) => p.to - p.speech);
     const frames = pick(job.frames, lengths);
     if (!frames.length && !job.list.length) { await forget(job.id); throw new Error(t("empty_rec")); }
@@ -657,7 +682,12 @@ async function deliver(job, ctx) {
         sent.voiceParts = sent.voiceParts || [];
         await upParts(b, name, b.type || "audio/webm", sent.voiceParts, job);
         sent.audio = sent.voiceParts.length > 1 ? sent.voiceParts : sent.voiceParts[0];
-      } catch { /* no audio - the phrases and frames go anyway */ }
+      } catch (e) {
+        // the only copy of the words: kept for the next visit, like the video below
+        sent.audioFails = (sent.audioFails || 0) + 1;
+        await saveMeta(job);
+        if (sent.audioFails < VIDEO_TRIES) throw new Error(t("audio_failed", { err: e?.message || e }));
+      }
       sent.audioDone = true;
       await saveMeta(job);
     }
@@ -695,8 +725,8 @@ async function deliver(job, ctx) {
     await again(() => ctx.send(text, sent.metas, `vf-${job.id}`), (x) => x && !x.error);
     await forget(job.id);
     pending = pending.filter((x) => x.id !== job.id);
-    const sum = sentSummary(job.list.length, sent.archive?.length ? job.frames.length : frames.length, lang());
-    banner(sum, 4000);
+    const sum = sentBanner(job.list, sent.archive?.length ? job.frames.length : frames.length, sent.audio, said.lang);
+    banner(sum, job.list.some((p) => p.fail) ? 15000 : 4000);
     return true;
   } catch (e) {
     banner(t("not_sent", { err: e?.message || e }), 15000);
@@ -711,7 +741,7 @@ const WAITS = [0, 1, 2, 3, 5, 5, 10, 10, 15, 15, 30, 30, 30, 30, 30, 30, 30];
 async function again(fn, ok) {
   let last = null;
   for (const wait of WAITS) {
-    if (wait) { banner(t("hub_down", { n: wait })); await sleep(wait * 1000); }
+    if (wait) { banner(t("hub_down", { n: wait })); await sleep(wait * 1000 / fast()); }
     try {
       const res = await fn();
       if (ok(res)) { if (wait) banner(""); return res; }
@@ -796,7 +826,8 @@ const put = (r, key, val) => (r.io = r.io.then(() => (r.dead ? null : keep("blob
 function meta(r) {
   return { id: r.id, key: r.key, wall: r.wall, voice: !!r.voice, stopped: !!r.stopped, sent: r.sent || null,
     length: r.length ?? (r.t0 != null ? performance.now() - r.t0 : 0),
-    list: r.list.map(({ from, speech, to, text }) => ({ from, speech, to, text })),
+    list: r.list.map(({ from, speech, to, text, silent, empty, fail }) => ({ from, speech, to, text,
+      ...(silent && { silent }), ...(empty && { empty }), ...(fail && { fail }) })),
     frames: r.frames.map(({ t: at, kind, phrase, n, tag }) => ({ t: at, kind, phrase, n, ...(tag != null ? { tag } : {}) })),
     tags: r.tags || [], drew: !!r.drew, ...(r.trashed ? { trashed: r.trashed } : {}) };
 }

@@ -88,6 +88,18 @@ class Source(unittest.TestCase):
         self.assertIn("sent.full", js)
         self.assertIn("noLimit,", read(os.path.join("tests", "e2e", "run.mjs")))
 
+    def test_a_refusing_recognizer_is_not_silent(self):
+        # Dec 24: the recognizer refused 148 phrases in a row, nothing on the screen said so and the message had only "(unintelligible)"
+        js, isl = read("main.js"), read("island.js")
+        self.assertIn("retryVoice(", js)                                # the lost phrases are asked again before sending
+        self.assertIn("island.warn(", js.replace("island?.warn", "island.warn"))   # a line under the island while recording
+        self.assertIn('"tab_title_warn"', js)                           # seen from another tab: the title of the hub's tab
+        self.assertIn("vfd-warn", isl)
+        start = js.index("function meta(r)")
+        for key in ("silent", "empty", "fail"):
+            self.assertIn(key, js[start:start + 900])                    # survives a reload together with the phrase
+        self.assertIn("voiceDead,", read(os.path.join("tests", "e2e", "run.mjs")))
+
     def test_stop_works_from_any_chat(self):
         # one recording per page: the button, the bin and the pen act on it from every chat; only delivery ("work") is locked
         js = read("main.js")
@@ -178,6 +190,7 @@ class Languages(unittest.TestCase):
         self.assertEqual(node_eval("ru", 'tr(L, "say_rec")'), "Остановить и отправить")
         self.assertEqual(node_eval("ru", 'tr(L, "not_sent", { err: "x" })'),
                          "Не отправилось: x. Запись осталась в браузере, отправлю снова, когда откроете этот чат")
+        self.assertEqual(node_eval("ru", 'tr(L, "voice_warn")'), "Слова не распознаются, но звук пишется. Можно продолжать")
         self.assertEqual(node_eval("ru", "sentSummary(5, 3, L)"), "Отправлено: 5 фраз, 3 кадра")
         self.assertTrue(node_eval("ru", "message({ length: 5000, voice: true, frames: [], phrases: [], lang: L })")
                         .startswith("Видео-фидбэк, 0:05. Видео не сохранилось, ниже мои слова"))

@@ -33,6 +33,7 @@ const ICONS = {
   fs: "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z",
   fsExit: "M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z",
   trash: "M 10 2 L 9 3 L 5 3 L 4 3 L 4 5 L 5 5 L 5 20 C 5 21.093063 5.9069372 22 7 22 L 17 22 C 18.093063 22 19 21.093063 19 20 L 19 5 L 20 5 L 20 3 L 19 3 L 18 3 L 15 3 L 14 2 L 10 2 z M 7 5 L 17 5 L 17 20 L 7 20 L 7 5 z",
+  warn: "M12 5.99 19.53 19H4.47L12 5.99M12 2 1 21h22L12 2zm1 14h-2v2h2v-2zm0-6h-2v4h2v-4z",
   min: "M6 19h12v2H6z",
   fold: "M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z",     // chevron left: fold the island to a strip
   unfold: "M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z",   // chevron right: unfold it
@@ -61,6 +62,7 @@ export function createIsland(o) {
   let ink = DRAW.ink;
   try { ink = inkColor(localStorage.getItem(INK_KEY)) || ink; } catch { /* no storage */ }
   let pop = null, find = null, grid = null, clockTimer = 0, toast = null, toastTimer = 0, retry = 0, tip = null;
+  let alert = null, warning = null;   // the warning line under the island and its text (kept while the island is closed)
   let collapsed = false, unfolded = null;   // the island is folded to a strip; the size of its window before it was folded
   try { collapsed = localStorage.getItem(COLLAPSED) === "1"; } catch { /* no storage */ }
   let cpop = null, cpaint = null;   // the colour popover, and its repaint from a colour that came from outside
@@ -381,6 +383,7 @@ export function createIsland(o) {
   const place = (x, y) => {
     const p = keepIn(x, y);
     if (p.x !== pos.x || p.y !== pos.y || !root.style.transform) { pos = p; put(); }
+    if (alert) under(alert);
     return p;
   };
   const home = () => {
@@ -436,17 +439,20 @@ export function createIsland(o) {
   const measureLayer = (el) => { el.vfW = el.offsetWidth; el.vfH = el.offsetHeight; };
   function under(el, fresh) {
     if (fresh || el.vfW === undefined) measureLayer(el);
-    const w = el.vfW, h = el.vfH;
+    const w = el.vfW;
+    // the warning line stays next to the island, the other layers go past it
+    const gap = EDGE + (alert && el !== alert ? alert.vfH + EDGE : 0), h = el.vfH + gap - EDGE;
     const up = !pipWin && vh() - (pos.y + size.h) - EDGE < h + EDGE && pos.y > vh() - (pos.y + size.h);
     // vfStart (the colour popover): flush with the island's left edge, not centred
     const want = el.vfStart ? pos.x : pos.x + size.w / 2 - w / 2;
     const left = Math.min(Math.max(EDGE, want), Math.max(EDGE, vw() - w - EDGE));
     const shift = `${left - pos.x}px 0`;
     if (el.vfShift !== shift) { el.vfShift = shift; el.style.translate = shift; }
-    if (el.vfUp !== up) {
+    if (el.vfUp !== up || el.vfGap !== gap) {
       el.vfUp = up;
-      el.style.top = up ? "" : `calc(100% + ${EDGE}px)`;
-      el.style.bottom = up ? `calc(100% + ${EDGE}px)` : "";
+      el.vfGap = gap;
+      el.style.top = up ? "" : `calc(100% + ${gap}px)`;
+      el.style.bottom = up ? `calc(100% + ${gap}px)` : "";
       const x = el.vfStart ? "26px" : "50%";
       el.style.transformOrigin = up ? `${x} 100%` : `${x} 0`;
     }
@@ -680,6 +686,23 @@ export function createIsland(o) {
     toast = null;
   }
 
+  // a line that stays under the island until it is taken back (null); it outlives folding, full screen and closing the island
+  function warn(text) {
+    warning = text || null;
+    if ((alert?.textContent || null) === (opened ? warning : null)) return;
+    alert?.remove();
+    alert = null;
+    if (opened && warning) {
+      alert = o.el("div", "vfd-toast vfd-warn");
+      alert.setAttribute("role", "status");
+      alert.append(icon("warn", true), o.el("span", "vfd-toast-text", warning));
+      root.append(alert);
+      under(alert, true);
+    }
+    for (const el of [pop, cpop, toast]) if (el) under(el);
+    pipFit();
+  }
+
   // Motion Gallery answers slowly while it starts: ask again until it does
   function ask() {
     clearTimeout(retry);
@@ -702,7 +725,7 @@ export function createIsland(o) {
     if (cpop) closeColor(true);
     else if (pop) { closePop(); mg.focus({ preventScroll: true }); } else if (tool) pick(null);
   };
-  const resize = () => { fit(); if (opened) { scale(); home(); if (pop) under(pop, true); if (cpop) under(cpop, true); if (toast) under(toast, true); } };
+  const resize = () => { fit(); if (opened) { scale(); if (alert) measureLayer(alert); home(); if (pop) under(pop, true); if (cpop) under(cpop, true); if (toast) under(toast, true); } };
 
   // Something is shown in the Fullscreen API: everything outside of it is inert, and the page under it is not drawn over. So the island
   // and the canvas go inside the element that is fullscreen, and back to the page when it leaves. The whole page (<html>) needs nothing.
@@ -1013,9 +1036,8 @@ export function createIsland(o) {
     const w = pipWin;
     if (!w) return;
     measure();
-    const layer = pop || cpop || toast;
-    root.classList.toggle("vfd-layer", !!layer);   // a popover under the island: the island sits at the top, the popover below it
-    const lw = layer ? layer.offsetWidth : 0, lh = layer ? layer.offsetHeight + EDGE : 0;
+    const { layer, lw, lh } = layers();
+    root.classList.toggle("vfd-layer", layer);   // a popover under the island: the island sits at the top, the popover below it
     const de = w.document.documentElement;
     const iw = (de.clientWidth || w.innerWidth) - 2 * PIP_PAD, ih = (de.clientHeight || w.innerHeight) - 2 * PIP_PAD;
     const fitW = iw >= Math.max(size.w, lw), fitH = ih >= size.h + lh;   // no room: pressed to the left / top edge, not centred
@@ -1034,6 +1056,11 @@ export function createIsland(o) {
     set("transform-origin", `${fitW ? "50%" : "0"} ${midY ? "50%" : "0"}`);
     set("transform", `translate(${fitW ? "-50%" : "0"}, ${midY ? "-50%" : "0"})`);
     fold.style.setProperty("display", collapsed ? "none" : "inline-flex", "important");   // "back to the page" lives only in the window: shown inline for the same reason
+  }
+  // what hangs under the island in its window: a popover or a toast, and the warning line
+  function layers() {
+    const on = [pop || cpop || toast, alert].filter(Boolean);
+    return { layer: on.length > 0, lw: Math.max(0, ...on.map((x) => x.offsetWidth)), lh: on.reduce((s, x) => s + x.offsetHeight + EDGE, 0) };
   }
   const PIP_PROPS = ["position", "left", "right", "bottom", "top", "margin", "transform-origin", "transform"];
   function pipDoc(w) {
@@ -1067,8 +1094,7 @@ export function createIsland(o) {
     const w = pipWin;
     if (!w) return;
     measure();
-    const layer = pop || cpop || toast;
-    const lw = layer ? layer.offsetWidth : 0, lh = layer ? layer.offsetHeight + EDGE : 0;
+    const { lw, lh } = layers();
     let nw = Math.ceil(Math.max(size.w, lw)) + 2 * PIP_PAD + (w.outerWidth - w.innerWidth);
     let nh = Math.ceil(size.h + lh) + 2 * PIP_PAD + (w.outerHeight - w.innerHeight);
     pipScale();
@@ -1122,6 +1148,7 @@ export function createIsland(o) {
     addEventListener("storage", follow);
     addEventListener("keydown", keys);
     document.addEventListener("pointerdown", away, true);
+    warn(warning);
     o.onToggle?.(true);
     ask();
   }
@@ -1133,6 +1160,8 @@ export function createIsland(o) {
     closePop();
     closeColor();
     dismissToast();
+    alert?.remove();
+    alert = null;
     tipOff();
     clearTimeout(retry);
     cancelAnimationFrame(frameId);
@@ -1154,5 +1183,5 @@ export function createIsland(o) {
   }
   function destroy() { close(); }
 
-  return { open, close, destroy, isOpen: () => opened, pick, recording, floatForScreen, isFloating: () => !!pipWin, box: root, canvas, strokes: () => strokes.length };
+  return { open, close, destroy, isOpen: () => opened, pick, recording, warn, floatForScreen, isFloating: () => !!pipWin, box: root, canvas, strokes: () => strokes.length };
 }

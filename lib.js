@@ -83,6 +83,69 @@ export function sentSummary(phrasesN, framesN, lang) {
   return tr(lang, "sent", { parts: parts.filter(Boolean).join(", ") });
 }
 
+// ───── the recognizer's answers ─────
+// words, no words (`empty`: it answered, but made nothing out), silence (`silent`: 422, no speech) and a refusal (`fail`) are
+// four different things: only a refusal is asked again, and the message must not call it unintelligible
+export function voiceAnswer(res) {
+  const got = { text: "", silent: false, empty: false, fail: null };
+  if (res && !res.error && res.data) {
+    got.text = String(res.data.text || "").trim();
+    got.empty = !got.text;
+  } else if (res?.status === 422) got.silent = true;
+  else {
+    const why = String(res?.data?.reason || res?.error || "").replace(/\s+/g, " ").trim().replace(/\.$/, "");
+    got.fail = { status: res?.status || 0, error: why.slice(0, 200) };
+  }
+  return got;
+}
+
+// refusals in a row: this many put the warning on the screen; an answer starts the count over, silence says nothing either way
+export const VOICE_ALARM = 2;
+export const voiceStreak = (n, p) => (p.fail ? n + 1 : p.silent ? n : 0);
+
+// the phrases lost to refusals, before sending: a pause before each round, about two minutes in all
+export const VOICE_WAITS = [0, 2e3, 5e3, 10e3, 20e3, 30e3, 40e3], VOICE_LIMIT = 120e3;
+const REFUSED = 3;   // refusals of one phrase while the others get their words: the recording is at fault, not the recognizer
+const tooBad = (p) => p.fail?.status === 413 || p.fail?.status === 415;   // the same sound gets the same answer
+const lost = (p) => !p.text && !p.silent && !p.empty && p.blob && !tooBad(p);
+
+// A round first asks one phrase (another one each time): refused - the next pause; answered - the recognizer is alive, and the
+// rest go, `jobs` at once, until it refuses twice in a row. ask(p) puts the answer into p and never throws
+export async function retryVoice(list, { ask, sleep, onWait, now = Date.now, jobs = 2, waits = VOICE_WAITS, limit = VOICE_LIMIT }) {
+  const start = now(), refused = new Map();
+  let round = 0, why = null;
+  const put = async (p) => { await ask(p); why = p.fail || why; };
+  for (const wait of waits) {
+    const left = list.filter((p) => lost(p) && (refused.get(p) || 0) < REFUSED);
+    if (!left.length || now() - start + wait > limit) break;
+    if (wait) { onWait?.(wait); await sleep(wait); }
+    const [probe] = left.splice(round++ % left.length, 1);
+    await put(probe);
+    if (probe.fail) { if (refused.has(probe)) refused.set(probe, refused.get(probe) + 1); continue; }
+    const bad = [];
+    let row = 0;
+    const worker = async () => {
+      while (left.length && row < 2) {
+        const p = left.shift();
+        await put(p);
+        if (p.fail) { row++; bad.push(p); } else row = 0;
+      }
+    };
+    await Promise.all(Array.from({ length: jobs }, worker));
+    if (row < 2) for (const p of bad) refused.set(p, (refused.get(p) || 0) + 1);
+  }
+  // not asked in time: refused all the same, for the same reason (and asked again if the message does not go now)
+  if (why) for (const p of list) if (lost(p) && !p.fail) p.fail = why;
+}
+
+// the banner after sending: the usual summary, and when the recognizer refused, plain words about it and about the audio
+export function sentBanner(list, framesN, audio, lang) {
+  const sum = sentSummary(list.length, framesN, lang);
+  if (!list.some((p) => p.fail)) return sum;
+  const some = list.some((p) => p.text);
+  return `${some ? sum : tr(lang, "sent_plain")}. ${tr(lang, some ? "words_some" : "words_none")}, ${tr(lang, audio ? "audio_went" : "audio_lost")}`;
+}
+
 // frame name in the archive: timecode h-mm-ss.t (tenths of a second; sorts by time), within the same tenth - with a number
 export function frameName(t, seen) {
   const d = Math.max(0, Math.floor(t / 100));
@@ -160,7 +223,7 @@ export function message({ length, phrases: list, frames, voice, audio, cut, vide
   const label = new Map(frames.map((f) => [f, `[Image #${++n}]`]));
   list.forEach((p, i) => {
     const mine = frames.filter((f) => f.kind !== "tag" && f.phrase === i).map((f) => label.get(f));
-    const said = p.text ? t("said", { text: p.text }) : t(voice ? "unclear" : "no_text");
+    const said = p.text ? t("said", { text: p.text }) : t(p.fail ? "unheard" : voice ? "unclear" : "no_text");
     lines.push(`${clock(p.speech)} ${said}${mine.length ? " " + mine.join(" ") : ""}`);
   });
   const loose = frames.filter((f) => f.kind !== "tag" && (f.phrase == null || f.phrase >= list.length)).map((f) => `${clock(f.t)} ${label.get(f)}`);
@@ -181,7 +244,12 @@ export function message({ length, phrases: list, frames, voice, audio, cut, vide
   if (cut) tail.push(t("cut"));
   // the audio is one path or, when it is over an upload, parts in order (an old pending record has a plain string)
   const voiceParts = Array.isArray(audio) ? audio : audio ? [audio] : [];
-  if (voiceParts.length === 1) tail.push(t(cut ? "audio_cut" : "audio_nophrases", { path: voiceParts[0] }));
+  const fail = list.findLast((p) => p.fail)?.fail;
+  if (fail) {
+    const reason = fail.error || (fail.status ? `HTTP ${fail.status}` : t("no_answer"));
+    tail.push(t(!voiceParts.length ? "failed_noaudio" : voiceParts.length > 1 ? "failed_parts" : "failed_audio",
+      { reason, path: voiceParts[0], paths: voiceParts.map((x) => `\`${x}\``).join(", ") }));
+  } else if (voiceParts.length === 1) tail.push(t(cut ? "audio_cut" : "audio_nophrases", { path: voiceParts[0] }));
   else if (voiceParts.length) tail.push(t("audio_parts", { paths: voiceParts.map((x) => `\`${x}\``).join(", ") }));
   if (video?.length) tail.push(video.length > 1
     ? t("video_parts", { paths: video.map((v) => `\`${v}\``).join(", ") })

@@ -18,10 +18,14 @@ export const STR = {
     screen_failed: "Could not start screen recording: {err}",
     no_mic: "No access to the microphone, recording the screen only",
     tab_title: "● {time} · recording",
+    tab_title_warn: "⚠ {time} · words not recognized, the audio is recorded",
+    voice_warn: "The words are not being recognized, but the audio is recorded. You can go on",
+    voice_wait: "The words are not recognized yet, retrying in {n} s. The recording is saved",
     discarded: "The recording is in the bin, nothing was sent to the agent. It is kept for a day",
     undo: "Undo",
     undo_gone: "The recording is no longer in the bin",
     empty_rec: "the recording has neither voice nor frames",
+    audio_failed: "the audio failed to upload ({err})",
     video_failed: "the screen video failed to upload ({err})",
     not_sent: "Not sent: {err}. The recording stayed in the browser, I will send it again when you open this chat",
     hub_down: "The hub is not answering, retrying in {n} s. The recording is saved in the browser",
@@ -30,6 +34,12 @@ export const STR = {
     undelivered: "There is undelivered video feedback ({list}). I will send it when you open this chat",
     // summary after sending: "Sent: 5 phrases, 3 frames"
     sent: "Sent: {parts}",
+    // the recognizer refused: "Sent. The words were not recognized, the whole audio was sent"
+    sent_plain: "Sent",
+    words_none: "The words were not recognized",
+    words_some: "Some of the words were not recognized",
+    audio_went: "the whole audio was sent",
+    audio_lost: "the audio could not be attached",
     phrase_forms: ["phrase", "phrases"],
     frame_forms: ["frame", "frames"],
     // pen island over the screen (drawing and animation tags)
@@ -84,6 +94,16 @@ export const STR = {
     head_novideo: "The video was not saved",
     said: "“{text}”",
     unclear: "(unintelligible)",
+    unheard: "(not transcribed)",
+    no_answer: "no answer from the hub",
+    failed_audio: "\"(not transcribed)\" means the speech recognizer refused, not that I spoke unclearly. Reason: {reason}. "
+      + "The whole audio of the recording is attached: `{path}`. Get the words with `hub voice transcribe \"{path}\"` and go "
+      + "through them by the same timecodes. When done, delete the file.",
+    failed_parts: "\"(not transcribed)\" means the speech recognizer refused, not that I spoke unclearly. Reason: {reason}. "
+      + "The whole audio of the recording is attached in parts (in order, join them byte for byte into one .webm): {paths}. "
+      + "Get the words with `hub voice transcribe <file>` and go through them by the same timecodes. When done, delete all the parts.",
+    failed_noaudio: "\"(not transcribed)\" means the speech recognizer refused, not that I spoke unclearly. Reason: {reason}. "
+      + "The audio could not be attached.",
     no_text: "(no transcript)",
     no_voice: "There is no voice in the recording, only frames.",
     voice_off_frames: "Voice transcription is not set up in the hub, there are only frames.",
@@ -125,10 +145,14 @@ export const STR = {
     screen_failed: "Не удалось включить запись экрана: {err}",
     no_mic: "Нет доступа к микрофону, пишу только экран",
     tab_title: "● {time} · запись",
+    tab_title_warn: "⚠ {time} · слова не распознаются, звук пишется",
+    voice_warn: "Слова не распознаются, но звук пишется. Можно продолжать",
+    voice_wait: "Слова пока не распознаются, повторю через {n} с. Запись сохранена",
     discarded: "Запись в корзине, агенту ничего не ушло. Хранится сутки",
     undo: "Отменить",
     undo_gone: "Записи в корзине уже нет",
     empty_rec: "в записи нет ни голоса, ни кадров",
+    audio_failed: "звук не загрузился ({err})",
     video_failed: "видео экрана не загрузилось ({err})",
     not_sent: "Не отправилось: {err}. Запись осталась в браузере, отправлю снова, когда откроете этот чат",
     hub_down: "Хаб не отвечает, повторю через {n} с. Запись сохранена в браузере",
@@ -136,6 +160,11 @@ export const STR = {
     resuming: "Досылаю запись {len}, прерванную перезапуском",
     undelivered: "Есть недоставленный видео-фидбэк ({list}). Отправлю, когда откроете этот чат",
     sent: "Отправлено: {parts}",
+    sent_plain: "Отправлено",
+    words_none: "Слова не распознались",
+    words_some: "Часть слов не распозналась",
+    audio_went: "звук ушёл целиком",
+    audio_lost: "звук приложить не удалось",
     phrase_forms: ["фраза", "фразы", "фраз"],
     frame_forms: ["кадр", "кадра", "кадров"],
     draw_bar: "Рисование на экране",
@@ -188,6 +217,16 @@ export const STR = {
     head_novideo: "Видео не сохранилось",
     said: "«{text}»",
     unclear: "(неразборчиво)",
+    unheard: "(не распознано)",
+    no_answer: "хаб не ответил",
+    failed_audio: "«(не распознано)» значит, что отказал сервис распознавания, а не что я говорил непонятно. Причина: {reason}. "
+      + "Звук записи приложен целиком: `{path}`. Получи слова командой `hub voice transcribe \"{path}\"` и разбери по тем же "
+      + "таймкодам. Разобрал, удали файл.",
+    failed_parts: "«(не распознано)» значит, что отказал сервис распознавания, а не что я говорил непонятно. Причина: {reason}. "
+      + "Звук записи приложен целиком, частями (по порядку, склей байт в байт в один .webm): {paths}. "
+      + "Получи слова командой `hub voice transcribe <файл>` и разбери по тем же таймкодам. Разобрал, удали все части.",
+    failed_noaudio: "«(не распознано)» значит, что отказал сервис распознавания, а не что я говорил непонятно. Причина: {reason}. "
+      + "Звук приложить не удалось.",
     no_text: "(без расшифровки)",
     no_voice: "Голоса в записи нет, только кадры.",
     voice_off_frames: "Расшифровка голоса в хабе не настроена, есть только кадры.",

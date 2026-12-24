@@ -89,7 +89,7 @@ const hub = {
     try {
       const r = await fetch(path, { method: "POST", headers: { "X-Hub": "1" }, body: JSON.stringify(body) });
       const j = await r.json().catch(() => ({}));
-      return r.ok ? { data: j } : { error: j.error || `http ${r.status}`, status: r.status };
+      return r.ok ? { data: j } : { error: j.error || `http ${r.status}`, status: r.status, data: j };
     } catch (e) { return { error: String(e), status: 0 }; }
   },
   addSlot(place, spec) { window.__slot = spec; window.__place = place; },
