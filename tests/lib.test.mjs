@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { COLORS, DRAW, FRAMES, INK_KEY, VOICE, bundles, clock, count, fadeAlpha, fmtDuration, frameName, hex2rgb, hsv2rgb, inkColor, matchItem, rgb2hex, rgb2hsv,
   isMac, MSG_MAX, VOICE_LIMIT, VOICE_WAITS, mediaUrl, message, phrases, pick, retryVoice, sentBanner, sentSummary, stamp, voiceAnswer, voiceStreak, zip } from "../lib.js";
+import * as lib from "../lib.js";
 import { STR, tr } from "../strings.js";
 
 // loudness over time: speech where [from, to)
@@ -381,7 +382,7 @@ const retry = async (n, up, opt = {}) => {
   let now = 0;
   const asked = [], waits = [];
   const list = Array.from({ length: n }, (_, i) => ({ i, text: "", blob: 1, fail: { status: 502, error: "x" } }));
-  await retryVoice(opt.list || list, { now: () => now, sleep: async (ms) => { now += ms; }, onWait: (ms) => waits.push(ms),
+  await retryVoice(opt.list || list, { now: () => now, sleep: async (ms) => { now += ms; waits.push(ms); },
     ask: async (p) => { asked.push(p.i); now += opt.took || 0; Object.assign(p, up(now, p) ? voiceAnswer({ data: { text: `w${p.i}` } }) : voiceAnswer({ error: "x", status: opt.status || 502 })); } });
   return { list, asked, waits, now };
 };
@@ -404,6 +405,28 @@ test("phrases the retry had no time to ask are refused too, not unintelligible",
   const text = message({ length: 148e3, phrases: never, frames: [], voice: true, audio: "/a.webm", lang: "en" });
   assert.equal((text.match(/^\d+:\d\d \(not transcribed\)/gm) || []).length, 148);
   assert.ok(!/unintelligible/.test(text));
+});
+
+test("the counter: a refused phrase is not a transcribed one", () => {
+  const fail = { status: 502, error: "x" };
+  assert.equal(lib.answered([{ text: "", fail }, { text: "", fail, heard: true }, { text: "" }]), 0);
+  assert.equal(lib.answered([{ text: "a" }, { text: "", silent: true }, { text: "", empty: true }, { text: "", fail }]), 3);
+});
+
+test("sent without waiting: the retry stops at once, during a pause and during a call, and every phrase has a reason", async () => {
+  for (const stopAt of [1, 2, 3, 4]) {   // the check after that many steps (a pause or a call) says stop
+    let steps = 0;
+    const list = Array.from({ length: 5 }, (_, i) => ({ i, text: "", blob: 1 }));
+    await lib.retryVoice(list, { now: () => 0, sleep: async () => { steps++; }, halt: () => steps >= stopAt,
+      ask: async (p) => { steps++; if (steps < stopAt) p.fail = { status: 502, error: "x" }; } });
+    assert.equal(steps, stopAt);
+    assert.ok(list.every((p) => p.fail && !p.text), String(stopAt));   // not "(unintelligible)": nobody answered
+  }
+  let calls = 0;                                                        // the recognizer is alive, the rest are going: they stop too
+  const list = Array.from({ length: 9 }, (_, i) => ({ i, text: "", blob: 1, fail: { status: 502, error: "x" } }));
+  await lib.retryVoice(list, { now: () => 0, sleep: async () => {}, halt: () => calls >= 3, ask: async (p) => { calls++; Object.assign(p, voiceAnswer({ data: { text: "w" } })); } });
+  assert.ok(calls <= 4, String(calls));
+  assert.equal(list.filter((p) => p.fail).length, 9 - calls);
 });
 
 test("the recognizer comes back: every phrase left gets its words, once", async () => {

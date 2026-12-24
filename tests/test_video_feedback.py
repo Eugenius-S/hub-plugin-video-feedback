@@ -105,7 +105,9 @@ class Source(unittest.TestCase):
         js = read("main.js")
         self.assertNotIn("R.key === root.__ctx.key", js)               # no check that the click comes from the chat that started it
         self.assertNotIn('"busy"', js)                                 # another chat is not shown as "busy" (disabled)
-        self.assertIn('b.disabled = phase === "work"', js)
+        self.assertNotIn("b.disabled", js)                             # a disabled button is silent: it says the last recording is still going
+        self.assertIn('b.setAttribute("aria-disabled", String(phase === "work"))', js)
+        self.assertIn('t("still_sending")', js)
 
     def test_pen_island_is_outside_the_recorded_body_and_the_gallery_is_only_read(self):
         # the island sits outside <body> so a tab capture can crop it out of the video; Motion Gallery is only read, locally

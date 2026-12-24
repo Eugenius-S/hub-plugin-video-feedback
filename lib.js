@@ -107,25 +107,31 @@ export const voiceStreak = (n, p) => (p.fail ? n + 1 : p.silent ? n : 0);
 export const VOICE_WAITS = [0, 2e3, 5e3, 10e3, 20e3, 30e3, 40e3], VOICE_LIMIT = 120e3;
 const REFUSED = 3;   // refusals of one phrase while the others get their words: the recording is at fault, not the recognizer
 const tooBad = (p) => p.fail?.status === 413 || p.fail?.status === 415;   // the same sound gets the same answer
-const lost = (p) => !p.text && !p.silent && !p.empty && p.blob && !tooBad(p);
+const heard = (p) => !!(p.text || p.silent || p.empty);
+const lost = (p) => !heard(p) && p.blob && !tooBad(p);
+// how many phrases are done, for the counter: a refused one still waits for its words
+export const answered = (list) => list.filter(heard).length;
 
 // A round first asks one phrase (another one each time): refused - the next pause; answered - the recognizer is alive, and the
-// rest go, `jobs` at once, until it refuses twice in a row. ask(p) puts the answer into p and never throws
-export async function retryVoice(list, { ask, sleep, onWait, now = Date.now, jobs = 2, waits = VOICE_WAITS, limit = VOICE_LIMIT }) {
+// rest go, `jobs` at once, until it refuses twice in a row. ask(p) puts the answer into p and never throws. halt() is true:
+// the person does not want to wait, nothing more is asked
+export async function retryVoice(list, { ask, sleep, halt = () => false, now = Date.now, jobs = 2, waits = VOICE_WAITS, limit = VOICE_LIMIT }) {
   const start = now(), refused = new Map();
   let round = 0, why = null;
   const put = async (p) => { await ask(p); why = p.fail || why; };
   for (const wait of waits) {
     const left = list.filter((p) => lost(p) && (refused.get(p) || 0) < REFUSED);
     if (!left.length || now() - start + wait > limit) break;
-    if (wait) { onWait?.(wait); await sleep(wait); }
+    if (wait) await sleep(wait);
+    if (halt()) break;
     const [probe] = left.splice(round++ % left.length, 1);
     await put(probe);
+    if (halt()) break;
     if (probe.fail) { if (refused.has(probe)) refused.set(probe, refused.get(probe) + 1); continue; }
     const bad = [];
     let row = 0;
     const worker = async () => {
-      while (left.length && row < 2) {
+      while (left.length && row < 2 && !halt()) {
         const p = left.shift();
         await put(p);
         if (p.fail) { row++; bad.push(p); } else row = 0;
@@ -135,6 +141,7 @@ export async function retryVoice(list, { ask, sleep, onWait, now = Date.now, job
     if (row < 2) for (const p of bad) refused.set(p, (refused.get(p) || 0) + 1);
   }
   // not asked in time: refused all the same, for the same reason (and asked again if the message does not go now)
+  if (!why && halt()) why = list.find((p) => p.fail)?.fail || { status: 0, error: "" };
   if (why) for (const p of list) if (lost(p) && !p.fail) p.fail = why;
 }
 

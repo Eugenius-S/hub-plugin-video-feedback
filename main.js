@@ -9,7 +9,7 @@
 // the text said "The video was not saved"); it is erased from the browser after the hub accepted the message.
 // UI texts and the message to the session: en by default, ru when the hub language is Russian (strings.js, picked by
 // hub.lang at use time).
-import { FRAMES, MSG_MAX, TRASH_MS, VOICE, VOICE_ALARM, bundles, clock, frameName, message, phrases, pick, retryVoice, sentBanner, stamp,
+import { FRAMES, MSG_MAX, TRASH_MS, VOICE, VOICE_ALARM, answered, bundles, clock, frameName, message, phrases, pick, retryVoice, sentBanner, stamp,
   triage, voiceAnswer, voiceStreak, zip } from "./lib.js";
 import { createIsland, icon } from "./island.js";
 import { tr } from "./strings.js";
@@ -61,7 +61,8 @@ export default function register(hub) {
       if (!b) {
         b = hub.el("button", "btn round quiet vf-btn");
         b.type = "button";
-        b.addEventListener("click", () => (R ? stop() : start(root.__ctx, snap)));   // one recording per page: stop works from any chat
+        // one recording per page: stop works from any chat; while the last one is being sent a press says so
+        b.addEventListener("click", () => (R?.phase === "work" ? busyNote() : R ? stop() : start(root.__ctx, snap)));
         // the bin is there while recording: said the wrong thing - delete it, nothing goes to the agent
         b.__trash = hub.el("button", "btn round quiet vf-trash");
         b.__trash.type = "button";
@@ -118,7 +119,7 @@ function paint(b) {
   if (b.dataset.sig === sig) return;
   b.dataset.sig = sig;
   b.className = "btn round quiet vf-btn vf-" + phase;
-  b.disabled = phase === "work";
+  b.setAttribute("aria-disabled", String(phase === "work"));   // not `disabled`: such a button gets no click and cannot say why
   b.replaceChildren();
   if (phase === "count") b.append(hubRef.el("span", "vf-num", String(R.left)));
   else if (phase === "rec") b.append(hubRef.el("span", "vf-dot"), hubRef.el("span", "vf-time", clock(performance.now() - R.t0)));
@@ -144,6 +145,7 @@ function paint(b) {
 function paintAll() {
   // the hub page does not reload by itself while this mark stands: a recording is running or not delivered yet
   document.documentElement.toggleAttribute("data-hub-hold", !!R && R.phase !== "count");
+  if (R?.phase !== "work") document.querySelector(".vf-note")?.remove();
   for (const [key, b] of buttons) if (b.isConnected) paint(b); else buttons.delete(key);
   // the island's stop button shows the same time as the hub's record button
   R?.island?.recording(R.phase === "rec" ? clock(performance.now() - R.t0) : null);
@@ -199,24 +201,41 @@ function bannerPut(n) {
   if (n.parentNode !== h) h.append(n);
   n.classList.toggle("vf-banner-fs", h !== document.body);
 }
-document.addEventListener("fullscreenchange", () => { const n = document.querySelector(".vf-banner"); if (n) bannerPut(n); });
+document.addEventListener("fullscreenchange", () => document.querySelectorAll(".vf-banner").forEach(bannerPut));
 // act: {label, run} - a button after the text (the bin's "Undo"); mini: a small quiet line in the corner for progress
-// (transcribing, sending) that must not cover the chat or the field
+// (transcribing, sending) that must not cover the chat or the field. The same act again: only the text changes, the button stays
+// (a new one each second would lose a press that began on the old one) and a screen reader does not read every second out
 function banner(text, ms, act, mini) {
-  let n = document.querySelector(".vf-banner");
+  let n = document.querySelector(".vf-banner:not(.vf-note)");
   if (!text) return n?.remove();
   if (!n) { n = hubRef.el("div", "vf-banner"); n.setAttribute("role", "status"); }
   bannerPut(n);
   n.classList.toggle("vf-banner-mini", !!mini);
-  n.textContent = text;
-  if (act) {
-    const b = hubRef.el("button", "vf-banner-act", act.label);
-    b.type = "button";
-    b.addEventListener("click", () => { n.remove(); act.run(); });
-    n.append(" ", b);
+  const same = !!act && n.__act === act;
+  n.setAttribute("aria-live", same ? "off" : "polite");
+  if (same) n.firstChild.data = text;
+  else {
+    n.textContent = text;
+    n.__act = act;
+    if (act) {
+      const b = hubRef.el("button", "vf-banner-act", act.label);
+      b.type = "button";
+      b.addEventListener("click", () => { n.remove(); act.run(); });
+      n.append(" ", b);
+    }
   }
   clearTimeout(n.__t);
   if (ms) n.__t = setTimeout(() => n.remove(), ms);
+}
+
+// a press on the record button while the last recording is being sent: its own line, the progress under it goes on
+function busyNote() {
+  let n = document.querySelector(".vf-note");
+  if (!n) { n = hubRef.el("div", "vf-banner vf-note"); n.setAttribute("role", "status"); }
+  bannerPut(n);
+  n.textContent = t("still_sending");
+  clearTimeout(n.__t);
+  n.__t = setTimeout(() => n.remove(), 4000);
 }
 
 async function start(ctx, snap) {
@@ -425,7 +444,7 @@ function pump(r) {
       r.refusals = voiceStreak(r.refusals, p);
       alarm(r);
       saveMeta(r);
-      progress(r);
+      if (R === r && r.phase === "work") progress(r);
       pump(r);
       if (!r.running && !r.waiting.length) r.onDrain?.();
     });
@@ -446,13 +465,12 @@ const drained = (r) => new Promise((ok) => {
 });
 
 // after the stop the transcription may take minutes: say how far it is, on the page and in the tab title (the tab is
-// usually out of sight), so a long wait does not look like a lost recording
-function progress(r) {
-  if (R !== r || r.phase !== "work" || !r.voice) return;
-  const all = r.list.length, done = r.list.filter((p) => p.heard).length;
-  if (done >= all) return;
-  banner(t("transcribing", { done, all }), 0, null, true);
-  document.title = t("tab_work", { done, all });
+// usually out of sight), so a long wait does not look like a lost recording. Refused phrases are not done: they are asked again
+function progress(job, act) {
+  const all = job.list.length, done = answered(job.list);
+  if (!job.voice || done >= all) return;
+  banner(t("transcribing", { done, all }), 0, act, true);
+  if (R?.title != null) document.title = t("tab_work", { done, all });   // a recording of a past life of the tab does not touch the title
 }
 
 // phrase -> text. hubRef.post does not throw: a refusal or no answer comes back as {error, status}.
@@ -469,23 +487,42 @@ async function transcribe(p, tries = 2) {
       await sleep(1500);
     }
   } catch (e) { p.fail = { status: 0, error: String(e?.message || e) }; }
-  p.heard = true;
 }
 
 const fast = () => globalThis.__vfFast || 1;   // only for the tests: shorter pauses
 
 // the phrases that were refused get their words before sending, if the recognizer comes back within about two minutes. Every
-// answer is saved at once: a reload in the middle goes on from there
+// answer is saved at once: a reload in the middle goes on from there. "Send now" in the banner ends it (sent.now, saved with
+// the recording: a later try does not wait again) and the message goes as it does when the time is up, with the audio
 async function hearLost(job) {
-  const all = job.list.length;
-  let asked = false;
-  const said = () => banner(t("transcribing", { done: job.list.filter((p) => p.text || p.silent || p.empty).length, all }), 0, null, true);
+  const sent = job.sent;
+  let asked = false, skip;
+  const skipped = new Promise((ok) => { skip = () => { sent.now = true; ok(); }; });
+  const act = { label: t("send_now"), run: skip };
   await retryVoice(job.list, {
-    jobs: VOICE_JOBS, sleep: (ms) => sleep(ms / fast()),
-    onWait: (ms) => banner(t("voice_wait", { n: ms / 1000 }), 0, null, true),
-    ask: async (p) => { asked = true; said(); await transcribe(p, 1); await saveMeta(job); },
+    jobs: VOICE_JOBS, halt: () => !!sent.now,
+    sleep: async (ms) => {   // the seconds run down; by the clock, a hidden tab ticks late
+      const end = performance.now() + ms / fast();
+      for (let left; !sent.now && (left = (end - performance.now()) * fast()) > 0;) {
+        const n = Math.ceil(left / 1000);
+        banner(t("voice_wait", { n }), 0, act, true);
+        await Promise.race([sleep((left - (n - 1) * 1000) / fast()), skipped]);
+      }
+    },
+    ask: async (p) => {
+      asked = true;
+      progress(job, act);
+      const got = { blob: p.blob };
+      await Promise.race([transcribe(got, 1), skipped]);
+      if (sent.now) return;   // a late answer is dropped: written after the message went, it would bring the recording back
+      Object.assign(p, got);
+      await saveMeta(job);
+    },
   });
-  if (asked) { await saveMeta(job); banner(t("sending"), 0, null, true); }
+  if (!asked) return;
+  await saveMeta(job);
+  banner(t("sending"), 0, null, true);
+  if (R?.title != null) document.title = R.title;
 }
 
 async function shoot(r, t, kind, extra) {
@@ -641,11 +678,11 @@ async function upParts(blob, name, mime, paths, job) {
 // leaves IndexedDB only after the hub accepted the message. What is already uploaded (sent) is not uploaded again
 async function deliver(job, ctx) {
   try {
-    if (job.voice) await hearLost(job);
+    const sent = (job.sent = job.sent || { metas: [], audio: null, audioDone: false });
+    if (job.voice && !sent.now) await hearLost(job);
     const lengths = job.list.map((p) => p.to - p.speech);
     const frames = pick(job.frames, lengths);
     if (!frames.length && !job.list.length) { await forget(job.id); throw new Error(t("empty_rec")); }
-    const sent = (job.sent = job.sent || { metas: [], audio: null, audioDone: false });
     for (const [i, f] of frames.entries()) {
       if (sent.metas[i]) continue;
       const up = await again(async () => hubRef.post("/api/upload", { name: `screen-${clock(f.t).replace(":", "-")}.jpg`,

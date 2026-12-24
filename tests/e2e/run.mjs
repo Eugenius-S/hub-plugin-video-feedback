@@ -59,7 +59,7 @@ function newHub(opts = {}) {
         s.sums.push(sum);
         if (n <= (s.voiceSilent || 0)) { s.busy--; s.quiet = (s.quiet || 0) + 1; return reply(422, { error: "no speech" }); }
         // voiceDown: the recognizer refuses everything until a scenario takes it back
-        if (s.voiceDown) { s.busy--; return reply(502, { error: "speech recognition did not work", reason: "HTTP 503: the service is overloaded." }); }
+        if (s.voiceDown) return setTimeout(() => { s.busy--; reply(502, { error: "speech recognition did not work", reason: "HTTP 503: the service is overloaded." }); }, s.voiceDownDelay || 0);
         if (n <= (s.voiceFail || 0)) { s.busy--; s.failed = (s.failed || 0) + 1; return reply(502, { error: "the engine is restarting" }); }
         return setTimeout(() => { s.busy--; s.heard = (s.heard || 0) + 1; reply(200, { text: `phrase ${s.heard}` }); }, s.voiceDelay || 0);
       }
@@ -519,6 +519,86 @@ async function voiceDead() {
       d.textContent = ${JSON.stringify(text.replaceAll(h.dir, "/hub/attachments"))}; document.body.append(d); })()`);
     await shotOf(b, "message");
     check(h.sends.length === 1, "one message");
+  } finally { b.close(); h.close(); }
+}
+
+// 5b7. the retry at its real pace: refused phrases are not counted as done, the seconds run down, the record button says why it
+// does not record, "Send now" ends the wait - a real double click, one message with the audio, and the next recording starts
+const BANNER = "document.querySelector('.vf-banner:not(.vf-note)')?.textContent || ''";
+const NOTE = "document.querySelector('.vf-note')?.textContent || ''";
+const click = async (b, q, count = 1) => {
+  const r = await boxOf(b, q), x = (r.x + r.r) / 2, y = (r.y + r.b) / 2;
+  await mouse(b, "mouseMoved", x, y);
+  for (let i = 1; i <= count; i++) for (const type of ["mousePressed", "mouseReleased"])
+    await b.page("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: i });
+};
+async function voiceNow() {
+  const h = newHub({ voiceDown: true });
+  await h.listen();
+  const b = await launch();
+  try {
+    await load(b, h, "?pulse&theme=clean-dark");
+    await view(b);
+    await b.ev("window.__hub.lang = 'ru'; window.__marks = []; setInterval(() => window.__marks.push(document.title + ' | ' + (" + BANNER + ")), 100); 0");
+    await record(b, 10);
+    await stopRec(b);
+    await until(() => b.ev(BANNER).then((x) => /повторю через 10 с/.test(x)), "the ten second wait", 30000);
+    await sleep(300);
+    await b.ev("window.__sendNow = document.querySelector('.vf-banner-act'); 0");
+    await shotOf(b, "retry-send-now");
+    const all = await boxOf(b, ".vf-banner");
+    await shotOf(b, "retry-send-now-close", { x: all.x - 24, y: all.y - 24, width: all.r - all.x + 40, height: all.b - all.y + 40 });
+    await sleep(3000);
+    const n = Number(/через (\d+) с/.exec(await b.ev(BANNER))?.[1]);
+    check(n >= 4 && n <= 7, `the seconds run down (${n} after about 3.5 s of 10)`);
+    check(await b.ev("window.__sendNow?.isConnected === true"), "the button stays the same node while the seconds change: a slow press is not lost");
+    await click(b, ".vf-btn");
+    check(/Прошлая запись ещё отправляется/.test(await b.ev(NOTE)), "a press on the busy record button says why");
+    check(await phase(b) === "work" && /повторю через/.test(await b.ev(BANNER)), "and changes nothing else");
+    await shotOf(b, "busy-note");
+    const calls = h.voice, t0 = Date.now();
+    await click(b, ".vf-banner-act", 2);
+    await until(() => h.sends.length, "the message in the chat", 8000);
+    check(Date.now() - t0 < 5000 && h.voice === calls, `sent at once, nothing more is asked (${Date.now() - t0} ms)`);
+    const text = h.sends[0].text, audio = h.uploads.filter((u) => /^voice-/.test(u.name));
+    check(audio.length === 1 && text.includes(`hub voice transcribe "${audio[0].path}"`) && /HTTP 503/.test(text) && !/неразборчиво/.test(text), "the message is the one after used-up retries: the reason, the audio, the command");
+    await until(async () => (await phase(b)) === null, "the record button is free", 5000);
+    check(!(await b.ev(NOTE)), "the note is gone with the sending");
+    const marks = await b.ev("window.__marks");
+    const wrong = marks.filter((x) => /◌ [1-9]\d*\/|Расшифровка [1-9]/.test(x));
+    check(marks.some((x) => /◌ 0\/\d+ · расшифровка/.test(x)) && !wrong.length, `no refused phrase was counted as done (${wrong[0] || "0/N all the way"})`);
+    await record(b, 1);
+    check(true, "the next recording starts");
+    await b.ev("document.querySelector('.vf-trash').click()");
+    await sleep(1500);
+    check(h.sends.length === 1, "one message");
+  } finally { b.close(); h.close(); }
+}
+
+// 5b8. the refusals are slow: "Send now" is there during a call too, does not wait for its answer, and the late answer does not
+// bring the sent recording back into the browser (a reload would send it again)
+async function voiceNowSlow() {
+  const h = newHub({ voiceDown: true, voiceDownDelay: 4000 });
+  await h.listen();
+  const b = await launch();
+  try {
+    await load(b, h, "?pulse");
+    await b.ev("window.__marks = []; setInterval(() => window.__marks.push(document.title + ' | ' + (" + BANNER + ")), 100); 0");
+    await record(b, 5);
+    await stopRec(b);
+    await until(() => b.ev("/Transcribing 0\\/\\d/.test(" + BANNER + ") && !!document.querySelector('.vf-banner-act')"), "a call of the retry is running, the button is there", 40000);
+    const wrong = (await b.ev("window.__marks")).filter((x) => /◌ [1-9]\d*\/|Transcribing [1-9]/.test(x));
+    check(!wrong.length, `a slow refusal is not counted as done either (${wrong[0] || "0/N all the way"})`);
+    const t0 = Date.now();
+    await click(b, ".vf-banner-act", 2);
+    await until(() => h.sends.length, "the message in the chat", 8000);
+    check(h.busy === 1 && Date.now() - t0 < 3500, `the message did not wait for the answer (${Date.now() - t0} ms)`);
+    check(/\(not transcribed\)/.test(h.sends[0].text) && !/unintelligible/.test(h.sends[0].text), "the phrases are (not transcribed)");
+    await until(() => !h.busy, "the late answer", 8000);
+    await sleep(500);
+    await load(b, h, "?pulse");
+    await sleep(3000);
+    check(h.sends.length === 1 && (await phase(b)) === null, "after a reload nothing is sent again");
   } finally { b.close(); h.close(); }
 }
 
@@ -2218,7 +2298,7 @@ async function noPip() {
   } finally { b.close(); h.close(); }
 }
 
-const cases = { noPip, macNoPip, noLimit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, reloadAfterAccept, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, voiceDead, voiceBack, voiceOffline, voiceReload, voiceAudioKept, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
+const cases = { noPip, macNoPip, noLimit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, reloadAfterAccept, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, voiceDead, voiceBack, voiceOffline, voiceReload, voiceAudioKept, voiceNow, voiceNowSlow, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
 let failed = 0;
 for (const [name, fn] of Object.entries(cases)) {
   if (only && only !== name) continue;
