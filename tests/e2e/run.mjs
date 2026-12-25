@@ -146,46 +146,72 @@ const shotOf = async (b, name, clip) => {
   await sleep(250);
   fs.writeFileSync(`${dir}/${String(++shotN).padStart(2, "0")}-${name}.png`, Buffer.from((await b.page("Page.captureScreenshot", clip ? { format: "png", clip: { ...clip, scale: 2 } } : { format: "png" })).data, "base64"));
 };
+// launch() and close(), one piece (from here to the end of launch): no Chrome of a run outlives it. With
+// --remote-debugging-pipe Chrome quits when the pipe (fd 3 and 4) closes, and it closes when node is gone, however it went,
+// SIGKILL included. The rest kills it at once and removes the profile this run made.
+const running = new Map();   // the Chrome process -> its throwaway profile
+function killChrome(proc) {
+  const dir = running.get(proc);
+  if (!dir) return;
+  running.delete(proc);
+  try { proc.kill("SIGKILL"); } catch { /* already gone */ }   // not SIGTERM: process.exit may follow at once, a loaded machine leaves the browser behind
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* throwaway anyway */ }
+}
+process.on("exit", () => { for (const proc of [...running.keys()]) killChrome(proc); });
+for (const s of ["SIGHUP", "SIGINT", "SIGTERM", "SIGALRM"]) process.on(s, () => process.exit(143));   // "exit" does not fire on a signal by itself
+
 async function launch() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-chrome-"));   // a fresh profile: the cache of an old main.js does not interfere
   const mode = process.env.VF_HEADED ? ["--window-position=60,40", "--window-size=1296,800"] : ["--headless=new"];   // VF_HEADED: a real window with the GPU
-  const proc = spawn(chrome, [...mode, "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--no-first-run",
+  const proc = spawn(chrome, [...mode, "--remote-debugging-port=0", "--remote-debugging-pipe", `--user-data-dir=${dir}`, "--no-first-run",
     "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required", "--disable-extensions",
     // a throwaway profile must not touch the real Keychain: on macOS Chrome asks to create/unlock it (a system dialog)
     "--use-mock-keychain", "--password-store=basic", "--disable-features=MacAppCodeSignClone", ...(process.env.VF_FLAGS ? process.env.VF_FLAGS.split(" ") : []), "about:blank"],
-  { stdio: ["ignore", "ignore", "pipe"] });
-  const ws = await new Promise((ok, bad) => {
-    let err = "";
-    proc.stderr.on("data", (d) => { err += d; const m = /DevTools listening on (ws:\/\/\S+)/.exec(err); if (m) ok(m[1]); });
-    proc.on("exit", () => bad(new Error("Chrome exited: " + err.slice(-500))));
-    setTimeout(() => bad(new Error("Chrome did not start")), 20000);
-  });
-  const browser = new WebSocket(ws);
-  await new Promise((ok) => (browser.onopen = ok));
-  let id = 0;
-  const waiting = new Map();
-  // a reload after a trusted click would stop on the "leave the page?" dialog of a running recording: accept it
-  browser.onmessage = (m) => {
-    const j = JSON.parse(m.data);
-    waiting.get(j.id)?.(j);
-    if (j.method === "Page.javascriptDialogOpening") browser.send(JSON.stringify({ id: ++id, method: "Page.handleJavaScriptDialog", params: { accept: true }, sessionId: j.sessionId }));
+  { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] });
+  running.set(proc, dir);
+  for (const pipe of [proc.stdio[3], proc.stdio[4]]) pipe?.on("error", () => { /* Chrome is gone */ });
+  const connect = async () => {
+    const ws = await new Promise((ok, bad) => {
+      let err = "";
+      proc.stderr.on("data", (d) => { err += d; const m = /DevTools listening on (ws:\/\/\S+)/.exec(err); if (m) ok(m[1]); });
+      proc.on("error", bad);
+      proc.on("exit", () => bad(new Error("Chrome exited: " + err.slice(-500))));
+    });
+    const browser = new WebSocket(ws);
+    await new Promise((ok, bad) => { browser.onopen = ok; browser.onerror = () => bad(new Error("no connection to Chrome")); });
+    let id = 0;
+    const waiting = new Map();
+    // a reload after a trusted click would stop on the "leave the page?" dialog of a running recording: accept it
+    browser.onmessage = (m) => {
+      const j = JSON.parse(m.data);
+      waiting.get(j.id)?.(j);
+      if (j.method === "Page.javascriptDialogOpening") browser.send(JSON.stringify({ id: ++id, method: "Page.handleJavaScriptDialog", params: { accept: true }, sessionId: j.sessionId }));
+    };
+    const send = (method, params = {}, sessionId) => new Promise((ok, bad) => {
+      const n = ++id;
+      waiting.set(n, (j) => (j.error ? bad(new Error(JSON.stringify(j.error))) : ok(j.result)));
+      browser.send(JSON.stringify({ id: n, method, params, sessionId }));
+    });
+    const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+    const page = (method, params) => send(method, params, sessionId);
+    await page("Page.enable");
+    await page("Runtime.enable");
+    const ev = async (expr) => {
+      const r = await page("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error("page: " + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+      return r.result.value;
+    };
+    return { page, ev, send, close: () => { try { browser.close(); } catch { /* already closed */ } killChrome(proc); } };
   };
-  const send = (method, params = {}, sessionId) => new Promise((ok, bad) => {
-    const n = ++id;
-    waiting.set(n, (j) => (j.error ? bad(new Error(JSON.stringify(j.error))) : ok(j.result)));
-    browser.send(JSON.stringify({ id: n, method, params, sessionId }));
-  });
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-  const page = (method, params) => send(method, params, sessionId);
-  await page("Page.enable");
-  await page("Runtime.enable");
-  const ev = async (expr) => {
-    const r = await page("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
-    if (r.exceptionDetails) throw new Error("page: " + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
-    return r.result.value;
-  };
-  return { page, ev, send, close: () => { try { browser.close(); } catch { /* already closed */ } proc.kill(); } };
+  let timer;
+  const late = new Promise((_, bad) => { timer = setTimeout(() => bad(new Error("Chrome did not start")), Number(process.env.VF_START_MS || 60000)); });
+  try {
+    return await Promise.race([connect(), late]);   // any failure of the start, a silent one too, closes this Chrome
+  } catch (e) {
+    killChrome(proc);
+    throw e;
+  } finally { clearTimeout(timer); }
 }
 
 const held = (b) => b.ev("document.documentElement.hasAttribute('data-hub-hold')");
@@ -786,15 +812,20 @@ async function drawTools() {
       await b.page("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "right", buttons: 0, clickCount: 1 });
     };
     await b.ev(`window.__ctx = 0; window.__ctxPrevented = null; addEventListener("contextmenu", (e) => { window.__ctx++; setTimeout(() => { window.__ctxPrevented = e.defaultPrevented; }); }, true)`);
+    // written by a setTimeout of the listener: wait for it, then take it (null again for the next click)
+    const prevented = async () => {
+      await until(() => b.ev("window.__ctxPrevented !== null"), "the context menu event", 5000);
+      return b.ev("(() => { const v = window.__ctxPrevented; window.__ctxPrevented = null; return v; })()");
+    };
     await tool(b, "oval");
     await rclick(600, 500);
     check(await b.ev("document.querySelector('.vf-draw').classList.contains('vf-on')") === false, "a right click on the canvas lets go of the tool");
-    check(await b.ev("window.__ctxPrevented") === true, "the right click on the canvas opens no context menu");
+    check(await prevented() === true, "the right click on the canvas opens no context menu");
     await tool(b, "oval");
     const at = await b.ev("(() => { const r = document.querySelector('.vfd-btn[data-tool=oval]').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()");
     await rclick(...at);
     check(await b.ev("document.querySelector('.vfd-btn[data-tool=oval]').getAttribute('aria-pressed')") === "false", "a right click on the pressed tool lets go of it");
-    check(await b.ev("window.__ctxPrevented") === true, "the right click on the tool opens no context menu");
+    check(await prevented() === true, "the right click on the tool opens no context menu");
     check(await b.ev("/right/i.test(document.querySelector('.vfd-btn[data-tool=pencil]').dataset.tip)"), "the tool's tip says that a right click lets go");
   } finally { b.close(); h.close(); }
 }
@@ -1865,6 +1896,14 @@ async function galleryClose() {
     await b.ev("window.__pipVisible = true; 0");
     const geo = () => b.ev("window.__pipGeo()");
     const near = (a, c) => Math.abs(a - c) <= 1;
+    // the window can take its old size later than 200 ms after the gallery is gone (up to 330 ms seen): wait for it, the checks
+    // judge. Never sooner than 200 ms: a jump in that time has to be seen
+    const shrunk = async (before) => {
+      await sleep(200);
+      let g;
+      await until(async () => { g = await geo(); return near(g.w, before.w) && near(g.h, before.h); }, "", 10000).catch(() => {});
+      return g;
+    };
     const corners = [["bottom right", "br", 10000, 10000], ["top left", "tl", 0, 0], ["bottom left", "bl", 0, 10000], ["top right", "tr", 10000, 0]];
     // the stand-in window starts at the size measured on the page, and the real one is fitted to its content on the first change: open and
     // close the gallery once, so that every corner starts from the settled size
@@ -1892,8 +1931,7 @@ async function galleryClose() {
       check(!!cross && /Motion Gallery/.test(cross.label), `${name}: the cross says what it closes (${cross && cross.label})`);
       await b.ev("window.__pip.document.querySelector('.vfd-pop .vfd-pop-x').click()");
       await until(() => b.ev("!window.__pip.document.querySelector('.vfd-pop')"), `${name}: the cross closes the gallery`);
-      await sleep(200);
-      const after = await geo();
+      const after = await shrunk(before);
       check(near(after.w, before.w) && near(after.h, before.h), `${name}: the window shrinks back (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
       check(near(after.x, before.x) && near(after.y, before.y), `${name}: the window is where it was, no jump (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
       check(await b.ev(`window.__pip.document.activeElement === ${mg} && ${mg}.getAttribute('aria-expanded') === 'false'`), `${name}: the focus is back on the gallery icon`);
@@ -1906,8 +1944,7 @@ async function galleryClose() {
     await until(() => b.ev("!!window.__pip.document.querySelector('.vfd-pop')"), "the gallery opens again");
     await b.ev("window.__pip.document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); 0");
     await until(() => b.ev("!window.__pip.document.querySelector('.vfd-pop')"), "Esc closes the gallery");
-    await sleep(200);
-    const after = await geo();
+    const after = await shrunk(before);
     check(near(after.x, before.x) && near(after.y, before.y) && near(after.h, before.h), `Esc: the window is back in place (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
   } finally { b.close(); h.close(); }
 }

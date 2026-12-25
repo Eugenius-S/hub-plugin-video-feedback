@@ -4,7 +4,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -153,6 +156,65 @@ class Source(unittest.TestCase):
             self.assertIsNone(z.testzip())
             self.assertEqual(z.namelist(), ["0-00-01.jpg", "0-00-02.jpg"])
             self.assertEqual(z.read("0-00-02.jpg").decode(), "кадр")
+
+
+FAKE_CHROME = """#!/bin/sh
+echo $$ > "$VF_FAKE_PID.part" && mv "$VF_FAKE_PID.part" "$VF_FAKE_PID"
+case "$VF_FAKE $*" in
+    "pipe "*--remote-debugging-pipe*) exec cat <&3 >/dev/null ;;   # as Chrome does: it quits when the pipe closes
+esac
+exec sleep 40                                                      # says nothing and stays
+"""
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+@unittest.skipUnless(shutil.which("node") and os.name != "nt", "needs node and a script as the fake Chrome")
+class NoChromeLeftBehind(unittest.TestCase):
+    """25.12: seven headless Chromes of e2e runs stayed and ate the Mac's memory. A fake stands for Chrome, none is started."""
+
+    def start(self, fake, **env):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        chrome, pidfile = os.path.join(self.tmp, "chrome"), os.path.join(self.tmp, "pid")
+        with open(chrome, "w") as f:
+            f.write(FAKE_CHROME)
+        os.chmod(chrome, 0o755)
+        env = dict(os.environ, TMPDIR=self.tmp, VF_CHROME=chrome, VF_FAKE=fake, VF_FAKE_PID=pidfile, **env)
+        node = subprocess.Popen(["node", os.path.join(ROOT, "tests", "e2e", "run.mjs"), "normal"], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(node.wait)
+        self.addCleanup(node.kill)
+        self.until(lambda: os.path.exists(pidfile), 20, "the fake Chrome started")
+        with open(pidfile) as f:
+            pid = int(f.read())
+        self.addCleanup(lambda: alive(pid) and os.kill(pid, signal.SIGKILL))
+        return node, pid
+
+    def until(self, done, seconds, what):
+        end = time.time() + seconds
+        while not done():
+            self.assertLess(time.time(), end, what)
+            time.sleep(0.05)
+
+    def test_chrome_quits_when_node_is_killed(self):
+        node, pid = self.start("pipe")
+        time.sleep(0.5)
+        self.assertTrue(alive(pid), "the fake Chrome quit while node lives: it got no pipe")
+        node.kill()   # SIGKILL, as subprocess.run(timeout=) does: node can do nothing about it
+        self.until(lambda: not alive(pid), 5, "Chrome outlived the killed node")
+
+    def test_a_silent_chrome_is_closed_with_its_profile(self):
+        node, pid = self.start("silent", VF_START_MS="2000")
+        node.wait(timeout=60)
+        self.until(lambda: not alive(pid), 5, "a Chrome that did not start was left running")
+        self.assertEqual([d for d in os.listdir(self.tmp) if d.startswith("vf-chrome-")], [])
 
 
 class Look(unittest.TestCase):
